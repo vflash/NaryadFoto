@@ -33,9 +33,10 @@ class AiEngine(private val appContext: Context) {
         /** Библиотека собрана только под 64-бит ARM — это современные телефоны. */
         val ABI_OK: Boolean = Build.SUPPORTED_ABIS.any { it.startsWith("arm64") }
 
-        // официальные зеркала модели (HF + резервное hf-mirror)
-        const val MODEL_URL = "https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-Q4_K_M.gguf"
-        const val MODEL_URL_MIRROR = "https://hf-mirror.com/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-Q4_K_M.gguf"
+        // официальные зеркала модели (HF + резервное hf-mirror);
+        // QAD-Q4_0 — квант, парный к mmproj Q8_0, иначе распознавание сбоит
+        const val MODEL_URL = "https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-QAD-Q4_0.gguf"
+        const val MODEL_URL_MIRROR = "https://hf-mirror.com/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-QAD-Q4_0.gguf"
         const val MMPROJ_URL = "https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/mmproj-LFM3-VL-2B-Q8_0.gguf"
         const val MMPROJ_URL_MIRROR = "https://hf-mirror.com/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/mmproj-LFM3-VL-2B-Q8_0.gguf"
 
@@ -52,6 +53,18 @@ class AiEngine(private val appContext: Context) {
     private val aiDir = File(appContext.filesDir, "ai").apply { mkdirs() }
     val modelFile = File(aiDir, "model.gguf")
     val mmprojFile = File(aiDir, "mmproj.gguf")
+
+    init {
+        // прежние сборки качали Q4_K_M — он не парный к mmproj Q8_0, на нём
+        // распознавание сбойно. При переходе на QAD-Q4_0 ровно один раз
+        // убираем старый автофайл и его недокачалку (файлы модели — не фото).
+        val marker = File(aiDir, "model.ver")
+        if (!marker.exists()) {
+            modelFile.delete()
+            File(modelFile.path + ".download").delete()
+            runCatching { marker.writeText("qad-q4_0") }
+        }
+    }
 
     private var handle = 0L
 
