@@ -1,0 +1,15 @@
+# артефакты сборки Gradle
+.gradle/
+build/
+.kotlin/
+
+# локальные пути к Android SDK (индивидуальны для каждого компьютера)
+local.properties
+
+# IDE
+.idea/
+*.iml
+.cxx/
+
+# рабочие логи
+*.log

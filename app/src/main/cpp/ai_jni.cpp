@@ -1,0 +1,301 @@
+// JNI-прослойка оффлайн-ИИ для «НарядФото»: llama.cpp + LFM3-VL (GGUF, CPU).
+// Java-класс: ru.zavod.naryadfoto.AiEngine
+
+#include <jni.h>
+#include <android/log.h>
+
+#include <atomic>
+#include <chrono>
+#include <ctime>
+#include <thread>
+#include <string>
+#include <vector>
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
+
+#define LOG_TAG "NaryadAI"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+void log_to_logcat(ggml_log_level level, const char * text, void * /*user_data*/) {
+    int prio = ANDROID_LOG_INFO;
+    if (level == GGML_LOG_LEVEL_ERROR) prio = ANDROID_LOG_ERROR;
+    else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
+    // строки ggml могут не иметь \0 на конце куска — печатаем как есть, до \n
+    std::string s(text);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    if (!s.empty()) __android_log_write(prio, LOG_TAG, s.c_str());
+}
+
+bool abort_cb(void * user_data) {
+    auto * flag = static_cast<std::atomic<bool> *>(user_data);
+    return flag->load(std::memory_order_relaxed);
+}
+
+bool progress_allow(float /*progress*/, void * user_data) {
+    auto * flag = static_cast<std::atomic<bool> *>(user_data);
+    return !flag->load(std::memory_order_relaxed);
+}
+
+struct Engine {
+    llama_model  * model = nullptr;
+    llama_context * lctx = nullptr;
+    mtmd_context * mctx  = nullptr;
+    const llama_vocab * vocab = nullptr;
+    llama_batch_ext * dbatch = nullptr;      // батч из одного токена для генерации
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> busy{false};
+};
+
+std::string jstring_to_utf8(JNIEnv * env, jstring s) {
+    const char * c = env->GetStringUTFChars(s, nullptr);
+    std::string out(c ? c : "");
+    if (c) env->ReleaseStringUTFChars(s, c);
+    return out;
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
+        JNIEnv * env, jobject /*thiz*/, jstring modelPath, jstring mmprojPath, jint nThreads) {
+
+    ggml_backend_load_all();
+    mtmd_helper_log_set(log_to_logcat, nullptr);
+
+    const std::string model = jstring_to_utf8(env, modelPath);
+    const std::string mmproj = jstring_to_utf8(env, mmprojPath);
+
+    auto * e = new Engine();
+    e->cancel = false;
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    mparams.progress_callback = progress_allow;
+    mparams.progress_callback_user_data = &e->cancel;
+
+    e->model = llama_model_load_from_file(model.c_str(), mparams);
+    if (!e->model) {
+        LOGE("model load failed: %s", model.c_str());
+        delete e;
+        return 0;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 4096;
+    cparams.n_batch = 2048;
+    cparams.n_ubatch = 1024;
+    cparams.n_seq_max = 1;
+    cparams.n_threads = nThreads;
+    cparams.n_threads_batch = nThreads;
+    cparams.abort_callback = abort_cb;
+    cparams.abort_callback_data = &e->cancel;
+
+    e->lctx = llama_init_from_model(e->model, cparams);
+    if (!e->lctx) {
+        LOGE("llama context init failed");
+        llama_model_free(e->model);
+        delete e;
+        return 0;
+    }
+    e->vocab = llama_model_get_vocab(e->model);
+
+    mtmd_context_params mtp = mtmd_context_params_default();
+    mtp.use_gpu = false;
+    mtp.print_timings = false;
+    mtp.n_threads = nThreads;
+    mtp.progress_callback = progress_allow;
+    mtp.progress_callback_user_data = &e->cancel;
+
+    e->mctx = mtmd_init_from_file(mmproj.c_str(), e->model, mtp);
+    if (!e->mctx) {
+        LOGE("mtmd init failed: %s", mmproj.c_str());
+        llama_free(e->lctx);
+        llama_model_free(e->model);
+        delete e;
+        return 0;
+    }
+
+    e->dbatch = llama_batch_ext_init(e->lctx);
+
+    LOGI("engine ready: n_ctx=%u n_threads=%d", cparams.n_ctx, (int) nThreads);
+    return reinterpret_cast<jlong>(e);
+}
+
+// Возвращает UTF-8 байты ответа; nullptr (null из Kotlin) — ошибка или отмена.
+JNIEXPORT jbyteArray JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
+        JNIEnv * env, jobject /*thiz*/, jlong handle, jstring imagePath, jstring prompt, jint nPredict) {
+
+    auto * e = reinterpret_cast<Engine *>(handle);
+    if (!e || !e->lctx || !e->mctx) return nullptr;
+
+    // защита от повторного одновременного вызова
+    bool expected = false;
+    if (!e->busy.compare_exchange_strong(expected, true)) return nullptr;
+    e->cancel = false;
+
+    std::string out;
+    bool failed = false;
+
+    const std::string imgPath = jstring_to_utf8(env, imagePath);
+    const std::string promptStr = jstring_to_utf8(env, prompt);
+
+    do { // единый выход по ошибке
+        // 1) картинка
+        mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
+        auto media = mtmd_helper_bitmap_init_from_file(e->mctx, imgPath.c_str(), false, init_opt);
+        if (!media.bitmap) {
+            LOGE("bitmap load failed: %s", imgPath.c_str());
+            failed = true;
+            break;
+        }
+
+        // 2) шаблон чата с маркером_media перед запросом
+        const char * tmpl = llama_model_chat_template(e->model, nullptr);
+        if (!tmpl) {
+            LOGE("model has no chat template");
+            mtmd_bitmap_free(media.bitmap);
+            failed = true;
+            break;
+        }
+        std::string content = std::string(mtmd_default_marker()) + "\n" + promptStr;
+        llama_chat_message msg{ "user", content.c_str() };
+        std::vector<char> buf(8192);
+        int32_t tlen = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), (int32_t) buf.size());
+        if (tlen < 0) {
+            LOGE("chat template failed: %d", tlen);
+            mtmd_bitmap_free(media.bitmap);
+            failed = true;
+            break;
+        }
+        if (tlen > (int32_t) buf.size()) {
+            buf.resize(tlen * 2);
+            tlen = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), (int32_t) buf.size());
+            if (tlen < 0) {
+                mtmd_bitmap_free(media.bitmap);
+                failed = true;
+                break;
+            }
+        }
+        std::string formatted(buf.data(), tlen);
+
+        // 3) режем по маркеру: [текст] <картинка> [текст]
+        const std::string marker = mtmd_default_marker();
+        std::vector<std::string> segments;
+        size_t start = 0, pos;
+        while ((pos = formatted.find(marker, start)) != std::string::npos) {
+            segments.push_back(formatted.substr(start, pos - start));
+            start = pos + marker.size();
+        }
+        segments.push_back(formatted.substr(start));
+        if (segments.size() != 2) {
+            LOGE("unexpected marker count: %zu", segments.size() - 1);
+            mtmd_bitmap_free(media.bitmap);
+            failed = true;
+            break;
+        }
+
+        mtmd_input_text t0{ segments[0].data(), segments[0].size(), false, true };
+        mtmd_input_text t1{ segments[1].data(), segments[1].size(), false, true };
+        const mtmd_input_part parts[3] = { { &t0, nullptr }, { nullptr, media.bitmap }, { &t1, nullptr } };
+        const mtmd_input_part * parts_ptr[3] = { &parts[0], &parts[1], &parts[2] };
+
+        // 4) новая последовательность: чистим KV, токенизируем, прогоняем промпт
+        llama_memory_clear(llama_get_memory(e->lctx), true);
+
+        mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+        int32_t res = mtmd_tokenize_from_parts(e->mctx, chunks, parts_ptr, 3, /*add_special*/ true);
+        if (res != 0) {
+            LOGE("mtmd_tokenize_from_parts failed: %d", res);
+            mtmd_input_chunks_free(chunks);
+            mtmd_bitmap_free(media.bitmap);
+            failed = true;
+            break;
+        }
+
+        llama_pos n_past = 0;
+        res = mtmd_helper_eval_chunks(e->mctx, e->lctx, chunks, /*n_past*/ 0, /*seq_id*/ 0,
+                                      /*n_batch*/ 2048, /*logits_last*/ true, &n_past);
+        mtmd_input_chunks_free(chunks);
+        mtmd_bitmap_free(media.bitmap);
+        if (res != 0) {
+            LOGE("prompt eval failed (cancelled?) res=%d", res);
+            failed = true;
+            break;
+        }
+
+        // 5) сэмплирование: рекомендации производителя LFM3-VL — temp 0.1, top_k 50, penalty 1.1
+        llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+        llama_sampler * smpl = llama_sampler_chain_init(sparams);
+        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(e->vocab), 64, 1.1f, 0.0f, 0.0f));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(50));
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.1f));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist((uint32_t) std::time(nullptr)));
+
+        for (int i = 0; i < nPredict && !e->cancel; i++) {
+            llama_token tok = llama_sampler_sample(smpl, e->lctx, -1);
+            llama_sampler_accept(smpl, tok);
+            if (llama_vocab_is_eog(e->vocab, tok)) break;
+
+            char piece[128];
+            int n = llama_token_to_piece(e->vocab, tok, piece, sizeof(piece), 0, false);
+            if (n > 0) out.append(piece, n);
+
+            llama_batch_ext_clear(e->dbatch);
+            int32_t idx = llama_batch_ext_add_token(e->dbatch, 0, tok);
+            if (idx < 0) { failed = true; break; }
+            llama_pos p = n_past++;
+            llama_batch_ext_set_pos(e->dbatch, idx, &p);
+            llama_batch_ext_set_output_logits(e->dbatch, idx, true);
+            if (llama_process(e->lctx, LLAMA_PROCESS_TYPE_DECODE, e->dbatch) != 0) {
+                LOGE("decode failed (cancelled?)");
+                failed = e->cancel.load();
+                break;
+            }
+        }
+
+        llama_sampler_free(smpl);
+    } while (false);
+
+    e->busy = false;
+
+    if (e->cancel.load()) return nullptr; // отмена
+    if (failed && out.empty()) return nullptr;
+
+    jbyteArray arr = env->NewByteArray((jsize) out.size());
+    if (arr) env->SetByteArrayRegion(arr, 0, (jsize) out.size(), reinterpret_cast<const jbyte *>(out.data()));
+    return arr;
+}
+
+JNIEXPORT void JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeCancel(JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
+    auto * e = reinterpret_cast<Engine *>(handle);
+    if (e) e->cancel = true;
+}
+
+JNIEXPORT void JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeUnload(JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
+    auto * e = reinterpret_cast<Engine *>(handle);
+    if (!e) return;
+    e->cancel = true;
+    // дождаться завершения распознавания, иначе free уронит процесс
+    while (e->busy.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (e->dbatch) llama_batch_ext_free(e->dbatch);
+    if (e->mctx) mtmd_free(e->mctx);
+    if (e->lctx) llama_free(e->lctx);
+    if (e->model) llama_model_free(e->model);
+    delete e;
+}
+
+} // extern "C"
