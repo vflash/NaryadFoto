@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -163,7 +164,7 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                     aiStage = "msg"
                 } else if (!graph.ai.modelReady()) {
                     aiMsg = "ИИ-модели на телефоне ещё нет. Открой «ИИ-модель» (звёздочка вверху списка " +
-                        "заданий) и нажми «Скачать модель» и «Скачать mmproj» — приложение скачает их само."
+                        "заданий) и нажми «Скачать модель и mmproj» — приложение скачает оба файла само."
                     aiStage = "msg"
                 } else {
                     scope.launch {
@@ -250,37 +251,59 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
 
     if (aiStage == "run") {
         AlertDialog(
-            onDismissRequest = {
-                // закрытие диалога = отмена, иначе движок продолжит молча крутить фото
-                graph.ai.cancel()
-                aiCancelling = true
-            },
+            // тап вне окна и кнопка «назад» НИЧЕГО не отменяют: случайное закрытие
+            // обрывало распознавание, а пользователь не понимал почему.
+            // Только явная кнопка «Отменить».
+            onDismissRequest = { },
             title = { Text("Распознавание") },
             text = {
                 val p = aiProg
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (aiCancelling) {
-                        Text("Останавливаю распознавание…", style = MaterialTheme.typography.bodyMedium)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(Modifier.size(22.dp))
+                            Text("Останавливаю распознавание…", style = MaterialTheme.typography.bodyMedium)
+                        }
                     } else {
-                        val frac = if (p.b > 0) (p.a.toFloat() / p.b).coerceIn(0f, 1f) else 0f
-                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
-                        Text(
-                            when (p.phase) {
-                                1 -> "Обрабатываем снимок: ${p.a}%"
-                                2 -> "Модель читает фото и пишет ответ: ${p.a} из ${p.b} токенов " +
-                                    "(${p.a * 100 / p.b}%)"
-                                else -> "ИИ начинает работу — на обычном телефоне всё занимает 1–3 минуты."
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
+                        when (p.phase) {
+                            1 -> {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                                Text(
+                                    "Обрабатываем снимок — самый долгий шаг, обычно около минуты…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            }
+                            2 -> {
+                                val frac = (p.a.toFloat() / p.b).coerceIn(0f, 1f)
+                                LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                                Text(
+                                    "Модель читает фото и пишет ответ: ${p.a} из ${p.b} токенов " +
+                                        "(${p.a * 100 / p.b}%)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            }
+                            else -> {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                                Text(
+                                    "ИИ начинает работу — на обычном телефоне всё занимает 1–3 минуты.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            }
+                        }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    graph.ai.cancel()
-                    aiCancelling = true
-                }) { Text("Отменить") }
+                // во время остановки кнопки уже нет — остаётся только дождаться
+                if (!aiCancelling) {
+                    TextButton(onClick = {
+                        graph.ai.cancel()
+                        aiCancelling = true
+                    }) { Text("Отменить") }
+                }
             },
         )
     }

@@ -71,6 +71,16 @@ bool mtmd_prog(float progress, void * user_data) {
     return true;
 }
 
+// затыкается в планировщик vision-кодировщика: вызывается на каждом узле его
+// графа, поэтому отмена снимка ловится за доли секунды, а не после всего encode.
+// ask=true — «нужен ли узел»: отказ растянул бы остаток графа в один расчёт,
+// поэтому узел всегда «нужен», а срываемся на ask=false сразу после его расчёта.
+bool mtmd_eval_cb(ggml_tensor * /*t*/, bool ask, void * user_data) {
+    auto * e = static_cast<Engine *>(user_data);
+    if (ask) return true;
+    return !e->cancel.load(std::memory_order_relaxed);
+}
+
 std::string jstring_to_utf8(JNIEnv * env, jstring s) {
     const char * c = env->GetStringUTFChars(s, nullptr);
     std::string out(c ? c : "");
@@ -112,7 +122,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = 4096;
     cparams.n_batch = 2048;
-    cparams.n_ubatch = 1024;
+    cparams.n_ubatch = 128; // чаще проверяем отмену внутри долгого чтения фото
     cparams.n_seq_max = 1;
     cparams.n_threads = nThreads;
     cparams.n_threads_batch = nThreads;
@@ -135,6 +145,8 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     mtp.n_threads = nThreads;
     mtp.progress_callback = mtmd_prog;
     mtp.progress_callback_user_data = e;
+    mtp.cb_eval = mtmd_eval_cb;
+    mtp.cb_eval_user_data = e;
 
     e->mctx = mtmd_init_from_file(mmproj.c_str(), e->model, mtp);
     if (!e->mctx) {
@@ -270,12 +282,23 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         e->prog_b = (int) (ptokens + nPredict);
         e->prog_a = 0;
         e->prog_phase = 2;
+        // на снимке показываем отдельный этап: vision-кодировщик глотает минуту
+        // без движения токенов, иначе прогресс «замирает» на первых числах
+        long long done_tokens = 0;
         for (size_t ci = 0; ci < nchunks; ci++) {
             const mtmd_input_chunk * ch = mtmd_input_chunks_get(chunks, ci);
+            if (mtmd_input_chunk_get_type(ch) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                e->prog_phase = 1;
+                e->prog_a = 0;
+                e->prog_b = 0;
+            }
             res = mtmd_helper_eval_chunk_single(e->mctx, e->lctx, ch, n_past, 0, 2048,
                                                 ci + 1 == nchunks, &n_past);
             if (res != 0) break;
-            e->prog_a += (int) mtmd_input_chunk_get_n_tokens(ch);
+            done_tokens += (long long) mtmd_input_chunk_get_n_tokens(ch);
+            e->prog_a = (int) done_tokens;
+            e->prog_b = (int) (ptokens + nPredict);
+            e->prog_phase = 2;
         }
         mtmd_input_chunks_free(chunks);
         mtmd_bitmap_free(media.bitmap);
