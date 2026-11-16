@@ -78,7 +78,11 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
 
     LaunchedEffect(dl.result) {
         when (dl.result) {
-            "ok" -> message = if (dl.mmproj) "mmproj скачан" else "Модель скачана — нажми «Загрузить модель в память»"
+            "ok" -> message = when {
+                dl.steps > 1 -> "Оба файла модели готовы — нажми «Загрузить модель в память»"
+                dl.mmproj -> "mmproj скачан"
+                else -> "Модель скачана — нажми «Загрузить модель в память»"
+            }
             "fail" -> message = "Скачать не удалось — проверь ссылку, сеть и свободное место. " +
                 "Уже скачанное сохранено: при повторном нажатии продолжится с того же места."
             "cancel" -> message = "Скачивание прервано — продолжится с того же места при повторном нажатии."
@@ -116,6 +120,12 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
         }
         message = null
         DownloadService.start(context, targets, asMmproj)
+    }
+
+    // одна кнопка на оба файла: уже скачанное сервис пропустит
+    fun startDownloadPair() {
+        message = null
+        DownloadService.startPair(context, url.trim().ifEmpty { null })
     }
 
     val pickModel = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
@@ -190,7 +200,7 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
                             loaded -> "✓ Модель в памяти — кнопка «Распознать» (звёздочка) работает в просмотрщике фото"
                             ai.modelReady() -> "Модель скачана, но в память ещё не загружена — нажми кнопку выше"
                             ai.modelFileReady() || ai.mmprojFileReady() ->
-                                "Файлы скачаны только наполовину — докачай второй файл ниже"
+                                "Файлы скачаны только наполовину — «Скачать модель и mmproj» докачает недостающее"
                             else -> "Модели на телефоне ещё нет — скачай её кнопками ниже"
                         },
                         style = MaterialTheme.typography.titleMedium,
@@ -224,7 +234,8 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
             if (dl.running) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(
-                    "Скачивание ${if (dl.mmproj) "mmproj" else "модели"}: " +
+                    "Скачивание ${if (dl.mmproj) "mmproj" else "модели"}" +
+                        (if (dl.steps > 1) " (файл ${dl.step} из ${dl.steps})" else "") + ": " +
                         (if (dl.total > 0) "${dl.done * 100 / dl.total}% " else "") +
                         "(${dl.done / (1 shl 20)} из ${maxOf(dl.total, 0) / (1 shl 20)} МБ) — " +
                         "можно закрыть экран, прогресс будет в уведомлении",
@@ -239,15 +250,21 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Button(
+                    enabled = coreOk,
+                    onClick = { startDownloadPair() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Скачать модель и mmproj") }
+                // точечная подпитка, если нужен только один файл
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
+                    OutlinedButton(
                         enabled = coreOk,
                         onClick = { startDownload(false) },
-                    ) { Text("Скачать модель") }
-                    Button(
+                    ) { Text("Только модель") }
+                    OutlinedButton(
                         enabled = coreOk,
                         onClick = { startDownload(true) },
-                    ) { Text("Скачать mmproj") }
+                    ) { Text("Только mmproj") }
                 }
             }
 
@@ -270,10 +287,10 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
                 Text(
                     "Как получить модель (сеть нужна только на время скачивания, " +
                         "распознавание работает оффлайн):\n" +
-                        "1. Нажать «Скачать модель» и «Скачать mmproj» — приложение само возьмёт файлы " +
-                        "с Hugging Face, а если он недоступен — с зеркала hf-mirror.com. Скачивание " +
-                        "переживает закрытие приложения и перезагрузку телефона: после обрыва " +
-                        "продолжится с того же места.\n" +
+                        "1. Нажать «Скачать модель и mmproj» — приложение само возьмёт оба файла " +
+                        "с Hugging Face, а если он недоступен — с зеркала hf-mirror.com; уже скачанное " +
+                        "пропускается. Скачивание переживает закрытие приложения и перезагрузку " +
+                        "телефона: после обрыва продолжится с того же места.\n" +
                         "2. Или вписать свою ссылку на .gguf в поле выше (например, другая квантизация " +
                         "или другая модель).\n" +
                         "3. Или скачать файлы на компьютере, переписать на телефон и выбрать кнопками " +

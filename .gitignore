@@ -13,3 +13,7 @@ local.properties
 
 # рабочие логи
 *.log
+
+# aica agent
+.ai-log/
+ai-patch-*.txt

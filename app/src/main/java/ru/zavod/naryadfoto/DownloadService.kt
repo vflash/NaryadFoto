@@ -32,6 +32,8 @@ class DownloadService : Service() {
         private const val ACTION_CANCEL = "ru.zavod.naryadfoto.action.CANCEL"
         private const val EXTRA_URLS = "urls"
         private const val EXTRA_MMPROJ = "mmproj"
+        private const val EXTRA_PAIR = "pair"
+        private const val EXTRA_CUSTOM = "custom"
         private const val NOTIF_ID = 42
         private const val CHANNEL = "model"
 
@@ -40,6 +42,8 @@ class DownloadService : Service() {
             val mmproj: Boolean = false,
             val done: Long = 0,
             val total: Long = 0,
+            val step: Int = 1, // какой файл качаем при парной загрузке
+            val steps: Int = 1,
             val result: String? = null, // null — нет итога | "ok" | "fail" | "cancel"
         )
 
@@ -52,6 +56,17 @@ class DownloadService : Service() {
                 action = ACTION_START
                 putExtra(EXTRA_URLS, urls.toTypedArray())
                 putExtra(EXTRA_MMPROJ, asMmproj)
+            }
+            ContextCompat.startForegroundService(context, i)
+        }
+
+        /** Одной кнопкой оба файла модели: что уже скачано — пропускается. */
+        fun startPair(context: Context, customModelUrl: String?) {
+            state.value = State(running = true, steps = 2)
+            val i = Intent(context, DownloadService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_PAIR, true)
+                putExtra(EXTRA_CUSTOM, customModelUrl)
             }
             ContextCompat.startForegroundService(context, i)
         }
@@ -81,15 +96,22 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                val urls = intent.getStringArrayExtra(EXTRA_URLS)?.toList().orEmpty()
-                if (urls.isEmpty()) {
-                    stopSelf()
-                    return START_NOT_STICKY
+                if (job != null) job?.cancel() // новая команда — прежняя снимаем
+                if (intent.getBooleanExtra(EXTRA_PAIR, false)) {
+                    startForeground(NOTIF_ID, build("Готовим скачивание…", "", null))
+                    state.value = State(running = true, steps = 2)
+                    job = scope.launch { runPair(intent.getStringExtra(EXTRA_CUSTOM)) }
+                } else {
+                    val urls = intent.getStringArrayExtra(EXTRA_URLS)?.toList().orEmpty()
+                    if (urls.isEmpty()) {
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                    val mm = intent.getBooleanExtra(EXTRA_MMPROJ, false)
+                    startForeground(NOTIF_ID, build("Готовим скачивание…", "", null))
+                    state.value = State(running = true, mmproj = mm)
+                    job = scope.launch { run(urls, mm) }
                 }
-                val mm = intent.getBooleanExtra(EXTRA_MMPROJ, false)
-                startForeground(NOTIF_ID, build("Готовим скачивание…", "", null))
-                state.value = State(running = true, mmproj = mm)
-                job = scope.launch { run(urls, mm) }
             }
             ACTION_CANCEL -> {
                 val j = job
@@ -99,37 +121,44 @@ class DownloadService : Service() {
         return START_NOT_STICKY
     }
 
-    private suspend fun run(urls: List<String>, mm: Boolean) {
-        // отдельный экземпляр движка — только ради путей файлов и самой загрузки;
-        // к загруженной в ОЗУ модели отношения не имеет
-        val ai = AiEngine(applicationContext)
+    /** Один файл: пробует ссылки по очереди, обновляет прогресс в state и уведомлении. */
+    private suspend fun downloadOne(
+        ai: AiEngine,
+        urls: List<String>,
+        mm: Boolean,
+        step: Int,
+        steps: Int,
+    ): Boolean {
         val label = if (mm) "mmproj" else "модели"
+        val where = if (steps > 1) "$label — файл $step из $steps" else label
         var ok = false
-        var result = "fail"
         var lastNotif = 0L
-        try {
-            for (u in urls) {
-                ok = ai.downloadResumable(u, mm) { d, t ->
-                    val now = System.currentTimeMillis()
-                    if (now - lastNotif >= 1000) {
-                        lastNotif = now
-                        state.value = State(running = true, mmproj = mm, done = d, total = t)
-                        val pct = if (t > 0) (d * 100 / t).toInt() else -1
-                        notify(build("Скачивание $label", mb(d, t), pct))
-                    }
+        for (u in urls) {
+            ok = ai.downloadResumable(u, mm) { d, t ->
+                val now = System.currentTimeMillis()
+                if (now - lastNotif >= 1000) {
+                    lastNotif = now
+                    state.value =
+                        State(running = true, mmproj = mm, done = d, total = t, step = step, steps = steps)
+                    val pct = if (t > 0) (d * 100 / t).toInt() else -1
+                    notify(build("Скачивание $where", mb(d, t), pct))
                 }
-                if (ok) break
             }
-            result = if (ok) "ok" else "fail"
-        } catch (e: CancellationException) {
-            result = "cancel"
+            if (ok) break
         }
+        return ok
+    }
+
+    /** Итог: состояние + финальное уведомление + остановка сервиса. */
+    private fun finish(result: String, mm: Boolean, pair: Boolean) {
         state.value = state.value.copy(running = false, result = result)
         notify(
             build(
-                when (result) {
-                    "ok" -> if (mm) "mmproj скачан" else "Модель скачана"
-                    "cancel" -> "Скачивание прервано — продолжится с того же места"
+                when {
+                    result == "ok" && pair -> "Модель и mmproj готовы"
+                    result == "ok" && mm -> "mmproj скачан"
+                    result == "ok" -> "Модель скачана"
+                    result == "cancel" -> "Скачивание прервано — продолжится с того же места"
                     else -> "Скачать не удалось — попробуй ещё раз, начнётся с того же места"
                 },
                 "",
@@ -137,6 +166,45 @@ class DownloadService : Service() {
             ),
         )
         stopSelf()
+    }
+
+    private suspend fun run(urls: List<String>, mm: Boolean) {
+        // отдельный экземпляр движка — только ради путей файлов и самой загрузки;
+        // к загруженной в ОЗУ модели отношения не имеет
+        val ai = AiEngine(applicationContext)
+        var result = "fail"
+        try {
+            result = if (downloadOne(ai, urls, mm, 1, 1)) "ok" else "fail"
+        } catch (e: CancellationException) {
+            result = "cancel"
+        }
+        finish(result, mm, pair = false)
+    }
+
+    /** Оба файла модели одной командой: готовое пропускаем, недостаемое докачиваем. */
+    private suspend fun runPair(customModelUrl: String?) {
+        val ai = AiEngine(applicationContext)
+        var result = "fail"
+        try {
+            var ok = true
+            if (ai.modelFileReady()) {
+                notify(build("Модель уже на телефоне — остаётся mmproj", "", -1))
+            } else {
+                val urls = listOfNotNull(customModelUrl, AiEngine.MODEL_URL, AiEngine.MODEL_URL_MIRROR)
+                ok = downloadOne(ai, urls, mm = false, step = 1, steps = 2)
+            }
+            if (ok && !ai.mmprojFileReady()) {
+                ok = downloadOne(
+                    ai,
+                    listOf(AiEngine.MMPROJ_URL, AiEngine.MMPROJ_URL_MIRROR),
+                    mm = true, step = 2, steps = 2,
+                )
+            }
+            result = if (ok) "ok" else "fail"
+        } catch (e: CancellationException) {
+            result = "cancel"
+        }
+        finish(result, mm = false, pair = true)
     }
 
     private fun mb(d: Long, t: Long): String =
