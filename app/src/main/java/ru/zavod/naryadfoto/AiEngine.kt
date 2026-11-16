@@ -55,21 +55,33 @@ class AiEngine(private val appContext: Context) {
     val mmprojFile = File(aiDir, "mmproj.gguf")
 
     init {
-        // прежние сборки качали Q4_K_M — он не парный к mmproj Q8_0, на нём
-        // распознавание сбойно. При переходе на QAD-Q4_0 ровно один раз
-        // убираем старый автофайл и его недокачалку (файлы модели — не фото).
+        // прежние сборки: качали непарный Q4_K_M, а скачанный считали готовым
+        // по одному размеру (>100 МБ) — оборванный поток проходил. Ровно один раз
+        // чистим файлы модели под контроль точного размера (файлы модели — не фото).
         val marker = File(aiDir, "model.ver")
-        if (!marker.exists()) {
+        if (runCatching { marker.readText().trim() }.getOrNull() != "qad2") {
             modelFile.delete()
+            mmprojFile.delete()
             File(modelFile.path + ".download").delete()
-            runCatching { marker.writeText("qad-q4_0") }
+            File(mmprojFile.path + ".download").delete()
+            runCatching { marker.writeText("qad2") }
         }
     }
 
     private var handle = 0L
 
-    fun modelFileReady(): Boolean = modelFile.length() > 100L * 1024 * 1024
-    fun mmprojFileReady(): Boolean = mmprojFile.length() > 20L * 1024 * 1024
+    /**
+     * Файл готов, если он минимально правдоподобен и (для скачанных приложением)
+     * его размер ровно такой, сколько обещал сервер — иначе это оборванный поток.
+     */
+    private fun readyWithLen(f: File, minBytes: Long): Boolean {
+        val n = f.length()
+        if (n < minBytes) return false
+        val want = runCatching { File(f.absolutePath + ".len").readText().trim().toLongOrNull() }.getOrNull()
+        return want == null || want == n
+    }
+    fun modelFileReady(): Boolean = readyWithLen(modelFile, 100L * 1024 * 1024)
+    fun mmprojFileReady(): Boolean = readyWithLen(mmprojFile, 20L * 1024 * 1024)
     fun modelReady(): Boolean = modelFileReady() && mmprojFileReady()
     fun coreOk(): Boolean = LIB_OK && ABI_OK
     fun isLoaded(): Boolean = handle != 0L
@@ -105,6 +117,7 @@ class AiEngine(private val appContext: Context) {
                     }
                 }
                 dst.delete()
+                File(dst.absolutePath + ".len").delete() // метка прежней автозагрузки больше не указ
                 ok = tmp.renameTo(dst)
             } catch (e: Exception) {
                 ok = false
@@ -170,8 +183,13 @@ class AiEngine(private val appContext: Context) {
                     tmp.delete()
                     return@withContext false
                 }
+                // сервер закрыл поток раньше без ошибки — файл оборван,
+                // оставляем полуфайл, докачка продолжится с того же места
+                if (total > 0 && done != total) return@withContext false
                 dst.delete()
-                tmp.renameTo(dst)
+                val renamed = tmp.renameTo(dst)
+                if (renamed && total > 0) File(dst.absolutePath + ".len").writeText(total.toString())
+                renamed
             } catch (e: CancellationException) {
                 throw e // полуфайл сохраняем — скачивание продолжится позже
             } catch (e: Exception) {
