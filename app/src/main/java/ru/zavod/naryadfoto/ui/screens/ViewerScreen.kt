@@ -272,7 +272,7 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                             1 -> {
                                 LinearProgressIndicator(Modifier.fillMaxWidth())
                                 Text(
-                                    "Обрабатываем снимок — самый долгий шаг, обычно около минуты…",
+                                    "Обрабатываем снимок — обычно десятки секунд…",
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                             }

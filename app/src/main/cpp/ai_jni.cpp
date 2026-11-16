@@ -147,6 +147,11 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     mtp.progress_callback_user_data = e;
     mtp.cb_eval = mtmd_eval_cb;
     mtp.cb_eval_user_data = e;
+    // скорость: метаданные mmproj разрешают гигантский снимок (~3000 визуальных
+    // токенов) — attention кодировщика квадратична, и обработка фото глотает
+    // минуту на телефоне. 1024 токенов: кодировщик ~в 9 раз меньше работы,
+    // чтение фото ~в 3 раза; смысл скана и показания приборов читаются и так
+    mtp.image_max_tokens = 1024;
 
     e->mctx = mtmd_init_from_file(mmproj.c_str(), e->model, mtp);
     if (!e->mctx) {
