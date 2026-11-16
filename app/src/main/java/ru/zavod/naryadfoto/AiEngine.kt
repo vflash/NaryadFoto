@@ -8,8 +8,12 @@ import android.provider.OpenableColumns
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -176,6 +180,13 @@ class AiEngine(private val appContext: Context) {
     var initError: String? = null
         private set
 
+    /** Ход распознавания: этап 0 нет | 1 обработка снимка | 2 чтение фото и генерация. */
+    data class Progress(val phase: Int = 0, val a: Int = 0, val b: Int = 0)
+    val progress = MutableStateFlow(Progress())
+
+    private val busyFlag = AtomicBoolean(false)
+    fun isBusy(): Boolean = busyFlag.get()
+
     suspend fun load(): Boolean = withContext(Dispatchers.IO) {
         if (handle != 0L) return@withContext true
         if (!modelReady()) {
@@ -188,10 +199,21 @@ class AiEngine(private val appContext: Context) {
         handle != 0L
     }
 
-    fun unload() {
-        if (handle != 0L) {
-            nativeUnload(handle)
-            handle = 0L
+    /**
+     * Выгрузка из ОЗУ. Ждёт, пока распознавание полностью не завершится
+     * (нативная выгрузка тоже ждёт busy), и делает это вне главной нити,
+     * чтобы интерфейс не зависал.
+     */
+    suspend fun unload() = withContext(Dispatchers.IO) {
+        while (!busyFlag.compareAndSet(false, true)) delay(100)
+        try {
+            if (handle != 0L) {
+                nativeUnload(handle)
+                handle = 0L
+            }
+            progress.value = Progress()
+        } finally {
+            busyFlag.set(false)
         }
     }
 
@@ -205,8 +227,31 @@ class AiEngine(private val appContext: Context) {
             lastError = "модель не загружена в память телефона"
             return@withContext null
         }
+        if (!busyFlag.compareAndSet(false, true)) {
+            lastError = "предыдущее распознавание ещё останавливается — подожди несколько секунд"
+            return@withContext null
+        }
         lastError = null
-        val bytes = nativeRecognize(handle, image.absolutePath, prompt, 320)
+        progress.value = Progress()
+        // опрос хода распознавания из натива, пока идёт blocking-вызов
+        val poll = launch {
+            while (true) {
+                val v = nativeProgress(handle)
+                progress.value = Progress(
+                    ((v ushr 42) and 3L).toInt(),
+                    ((v ushr 21) and 0x1FFFFFL).toInt(),
+                    (v and 0x1FFFFFL).toInt(),
+                )
+                delay(300)
+            }
+        }
+        val bytes = try {
+            nativeRecognize(handle, image.absolutePath, prompt, 320)
+        } finally {
+            poll.cancel()
+            runCatching { poll.join() } // опросчик должен точно завершиться до выгрузки модели
+            busyFlag.set(false)
+        }
         if (bytes == null) {
             lastError = runCatching { nativeLastError(handle) }.getOrNull()?.takeIf { it.isNotEmpty() }
                 ?: "ошибка или отмена"
@@ -219,6 +264,7 @@ class AiEngine(private val appContext: Context) {
     external fun nativeRecognize(handle: Long, imagePath: String, prompt: String, nPredict: Int): ByteArray?
     external fun nativeCancel(handle: Long)
     external fun nativeUnload(handle: Long)
+    external fun nativeProgress(handle: Long): Long
     external fun nativeLastError(handle: Long): String?
     external fun nativeInitError(): String?
 }

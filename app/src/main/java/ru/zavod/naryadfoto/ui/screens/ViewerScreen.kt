@@ -25,11 +25,13 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -67,6 +69,8 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
     var aiText by remember { mutableStateOf("") }
     var aiMsg by remember { mutableStateOf<String?>(null) }
     var aiPhoto by remember { mutableStateOf<Photo?>(null) }
+    var aiCancelling by remember { mutableStateOf(false) }
+    val aiProg by graph.ai.progress.collectAsState()
     val scope = rememberCoroutineScope()
 
     val photos by produceState(initialValue = emptyList<Photo>(), photoId) {
@@ -153,12 +157,17 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             IconButton(onClick = {
                 val p = photos.getOrNull(pagerState.currentPage) ?: return@IconButton
                 aiPhoto = p
-                if (!graph.ai.modelReady()) {
+                if (graph.ai.isBusy()) {
+                    aiMsg = "Предыдущее распознавание ещё останавливается — подожди несколько секунд " +
+                        "и нажми снова."
+                    aiStage = "msg"
+                } else if (!graph.ai.modelReady()) {
                     aiMsg = "ИИ-модели на телефоне ещё нет. Открой «ИИ-модель» (звёздочка вверху списка " +
                         "заданий) и нажми «Скачать модель» и «Скачать mmproj» — приложение скачает их само."
                     aiStage = "msg"
                 } else {
                     scope.launch {
+                        aiCancelling = false
                         aiStage = "load"
                         if (!graph.ai.load()) {
                             aiStage = "msg"
@@ -171,6 +180,8 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                             if (text != null) {
                                 aiText = text
                                 aiStage = "result"
+                            } else if (graph.ai.lastError == "операция отменена") {
+                                aiStage = "idle" // отмена — не ошибка, диалог уже закрыт
                             } else {
                                 aiStage = "msg"
                                 aiMsg = "Распознавание не получилось: " +
@@ -239,13 +250,36 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
 
     if (aiStage == "run") {
         AlertDialog(
-            onDismissRequest = { aiStage = "idle" },
+            onDismissRequest = {
+                // закрытие диалога = отмена, иначе движок продолжит молча крутить фото
+                graph.ai.cancel()
+                aiCancelling = true
+            },
             title = { Text("Распознавание") },
-            text = { Text("ИИ рассматривает фото — от 20 секунд до пары минут.") },
+            text = {
+                val p = aiProg
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (aiCancelling) {
+                        Text("Останавливаю распознавание…", style = MaterialTheme.typography.bodyMedium)
+                    } else {
+                        val frac = if (p.b > 0) (p.a.toFloat() / p.b).coerceIn(0f, 1f) else 0f
+                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                        Text(
+                            when (p.phase) {
+                                1 -> "Обрабатываем снимок: ${p.a}%"
+                                2 -> "Модель читает фото и пишет ответ: ${p.a} из ${p.b} токенов " +
+                                    "(${p.a * 100 / p.b}%)"
+                                else -> "ИИ начинает работу — на обычном телефоне всё занимает 1–3 минуты."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     graph.ai.cancel()
-                    aiStage = "idle"
+                    aiCancelling = true
                 }) { Text("Отменить") }
             },
         )

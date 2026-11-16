@@ -169,8 +169,11 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
                 ) { Text(if (loaded) "Модель уже в памяти" else "Загрузить модель в память") }
                 if (loaded) {
                     OutlinedButton(onClick = {
-                        ai.unload()
-                        loaded = false
+                        // выгрузка ждёт окончания распознавания — только вне главной нити
+                        scope.launch {
+                            ai.unload()
+                            loaded = false
+                        }
                     }) { Text("Выгрузить") }
                 }
                 if (stage == "load") CircularProgressIndicator(Modifier.size(24.dp))

@@ -52,10 +52,24 @@ struct Engine {
     std::atomic<bool> cancel{false};
     std::atomic<bool> busy{false};
     std::string last_error;                  // причина отказа распознавания (для интерфейса)
+    // ход распознавания для интерфейса: этап, сделано, всего
+    std::atomic<int> prog_phase{0};          // 0 нет | 1 обработка снимка | 2 чтение+генерация
+    std::atomic<int> prog_a{0};
+    std::atomic<int> prog_b{0};
 };
 
 // причина отказа загрузки движка — она вне Engine, т.к. движок не создан
 std::string g_init_error;
+
+// прогресс обработки снимка (vision): отмечает этап и слушает отмену
+bool mtmd_prog(float progress, void * user_data) {
+    auto * e = static_cast<Engine *>(user_data);
+    if (e->cancel.load(std::memory_order_relaxed)) return false;
+    e->prog_phase = 1;
+    e->prog_a = static_cast<int>(progress * 100.0f);
+    e->prog_b = 100;
+    return true;
+}
 
 std::string jstring_to_utf8(JNIEnv * env, jstring s) {
     const char * c = env->GetStringUTFChars(s, nullptr);
@@ -119,8 +133,8 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     mtp.use_gpu = false;
     mtp.print_timings = false;
     mtp.n_threads = nThreads;
-    mtp.progress_callback = progress_allow;
-    mtp.progress_callback_user_data = &e->cancel;
+    mtp.progress_callback = mtmd_prog;
+    mtp.progress_callback_user_data = e;
 
     e->mctx = mtmd_init_from_file(mmproj.c_str(), e->model, mtp);
     if (!e->mctx) {
@@ -149,11 +163,19 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
     // защита от повторного одновременного вызова
     bool expected = false;
     if (!e->busy.compare_exchange_strong(expected, true)) {
-        e->last_error = "распознавание уже выполняется";
+        e->last_error = "предыдущее распознавание ещё не остановилось — подожди пару секунд";
         return nullptr;
     }
+    // busy снимается только при полном выходе из функции: выгрузка ждёт именно его
+    struct BusyGuard {
+        Engine * e;
+        ~BusyGuard() { e->busy = false; }
+    } guard{e};
     e->cancel = false;
     e->last_error.clear();
+    e->prog_phase = 0;
+    e->prog_a = 0;
+    e->prog_b = 0;
 
     std::string out;
     bool failed = false;
@@ -239,9 +261,22 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
             break;
         }
 
+        // по чанкам, а не одним вызовом: можно отмечать прогресс по токенам
         llama_pos n_past = 0;
-        res = mtmd_helper_eval_chunks(e->mctx, e->lctx, chunks, /*n_past*/ 0, /*seq_id*/ 0,
-                                      /*n_batch*/ 2048, /*logits_last*/ true, &n_past);
+        const size_t nchunks = mtmd_input_chunks_size(chunks);
+        long long ptokens = 0;
+        for (size_t ci = 0; ci < nchunks; ci++)
+            ptokens += (long long) mtmd_input_chunk_get_n_tokens(mtmd_input_chunks_get(chunks, ci));
+        e->prog_b = (int) (ptokens + nPredict);
+        e->prog_a = 0;
+        e->prog_phase = 2;
+        for (size_t ci = 0; ci < nchunks; ci++) {
+            const mtmd_input_chunk * ch = mtmd_input_chunks_get(chunks, ci);
+            res = mtmd_helper_eval_chunk_single(e->mctx, e->lctx, ch, n_past, 0, 2048,
+                                                ci + 1 == nchunks, &n_past);
+            if (res != 0) break;
+            e->prog_a += (int) mtmd_input_chunk_get_n_tokens(ch);
+        }
         mtmd_input_chunks_free(chunks);
         mtmd_bitmap_free(media.bitmap);
         if (res != 0) {
@@ -280,12 +315,11 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
                 failed = e->cancel.load();
                 break;
             }
+            e->prog_a += 1; // сгенерирован ещё один токен ответа
         }
 
         llama_sampler_free(smpl);
     } while (false);
-
-    e->busy = false;
 
     if (e->cancel.load()) {
         e->last_error = "операция отменена";
@@ -302,6 +336,17 @@ JNIEXPORT void JNICALL
 Java_ru_zavod_naryadfoto_AiEngine_nativeCancel(JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
     auto * e = reinterpret_cast<Engine *>(handle);
     if (e) e->cancel = true;
+}
+
+// ход распознавания: (этап<<42) | (сделано<<21) | всего; 0,0,0 — идёт не распознавание
+JNIEXPORT jlong JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeProgress(JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
+    auto * e = reinterpret_cast<Engine *>(handle);
+    if (!e) return 0;
+    const jlong phase = e->prog_phase.load(std::memory_order_relaxed);
+    const jlong a = e->prog_a.load(std::memory_order_relaxed);
+    const jlong b = e->prog_b.load(std::memory_order_relaxed);
+    return (phase << 42) | (a << 21) | b;
 }
 
 // человекочитаемая причина последнего сбоя распознавания (null если сбоя не было)
