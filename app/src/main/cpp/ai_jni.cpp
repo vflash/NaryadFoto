@@ -51,7 +51,11 @@ struct Engine {
     llama_batch_ext * dbatch = nullptr;      // батч из одного токена для генерации
     std::atomic<bool> cancel{false};
     std::atomic<bool> busy{false};
+    std::string last_error;                  // причина отказа распознавания (для интерфейса)
 };
+
+// причина отказа загрузки движка — она вне Engine, т.к. движок не создан
+std::string g_init_error;
 
 std::string jstring_to_utf8(JNIEnv * env, jstring s) {
     const char * c = env->GetStringUTFChars(s, nullptr);
@@ -73,6 +77,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
 
     const std::string model = jstring_to_utf8(env, modelPath);
     const std::string mmproj = jstring_to_utf8(env, mmprojPath);
+    g_init_error.clear();
 
     auto * e = new Engine();
     e->cancel = false;
@@ -85,6 +90,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     e->model = llama_model_load_from_file(model.c_str(), mparams);
     if (!e->model) {
         LOGE("model load failed: %s", model.c_str());
+        g_init_error = "файл модели не открылся или повреждён — качни модель заново";
         delete e;
         return 0;
     }
@@ -102,6 +108,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     e->lctx = llama_init_from_model(e->model, cparams);
     if (!e->lctx) {
         LOGE("llama context init failed");
+        g_init_error = "не хватило ОЗУ для контекста модели — закрой другие приложения";
         llama_model_free(e->model);
         delete e;
         return 0;
@@ -118,6 +125,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     e->mctx = mtmd_init_from_file(mmproj.c_str(), e->model, mtp);
     if (!e->mctx) {
         LOGE("mtmd init failed: %s", mmproj.c_str());
+        g_init_error = "файл mmproj повреждён или не подходит к этой модели";
         llama_free(e->lctx);
         llama_model_free(e->model);
         delete e;
@@ -140,8 +148,12 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
 
     // защита от повторного одновременного вызова
     bool expected = false;
-    if (!e->busy.compare_exchange_strong(expected, true)) return nullptr;
+    if (!e->busy.compare_exchange_strong(expected, true)) {
+        e->last_error = "распознавание уже выполняется";
+        return nullptr;
+    }
     e->cancel = false;
+    e->last_error.clear();
 
     std::string out;
     bool failed = false;
@@ -155,6 +167,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         auto media = mtmd_helper_bitmap_init_from_file(e->mctx, imgPath.c_str(), false, init_opt);
         if (!media.bitmap) {
             LOGE("bitmap load failed: %s", imgPath.c_str());
+            e->last_error = "не удалось прочитать файл фото";
             failed = true;
             break;
         }
@@ -173,6 +186,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         int32_t tlen = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), (int32_t) buf.size());
         if (tlen < 0) {
             LOGE("chat template failed: %d", tlen);
+            e->last_error = "шаблон чата модели не поддерживается (код " + std::to_string(tlen) + ")";
             mtmd_bitmap_free(media.bitmap);
             failed = true;
             break;
@@ -181,6 +195,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
             buf.resize(tlen * 2);
             tlen = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), (int32_t) buf.size());
             if (tlen < 0) {
+                e->last_error = "шаблон чата не помещается в буфер (код " + std::to_string(tlen) + ")";
                 mtmd_bitmap_free(media.bitmap);
                 failed = true;
                 break;
@@ -199,6 +214,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         segments.push_back(formatted.substr(start));
         if (segments.size() != 2) {
             LOGE("unexpected marker count: %zu", segments.size() - 1);
+            e->last_error = "шаблон чата дал " + std::to_string((int) segments.size() - 1) + " медиа-меток, ожидалась одна";
             mtmd_bitmap_free(media.bitmap);
             failed = true;
             break;
@@ -216,6 +232,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         int32_t res = mtmd_tokenize_from_parts(e->mctx, chunks, parts_ptr, 3, /*add_special*/ true);
         if (res != 0) {
             LOGE("mtmd_tokenize_from_parts failed: %d", res);
+            e->last_error = "сбой разбиения текста и картинки (код " + std::to_string(res) + ")";
             mtmd_input_chunks_free(chunks);
             mtmd_bitmap_free(media.bitmap);
             failed = true;
@@ -229,6 +246,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         mtmd_bitmap_free(media.bitmap);
         if (res != 0) {
             LOGE("prompt eval failed (cancelled?) res=%d", res);
+            e->last_error = "модель не смогла обработать запрос (код " + std::to_string(res) + ") — вероятно, не хватило ОЗУ";
             failed = true;
             break;
         }
@@ -258,6 +276,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
             llama_batch_ext_set_output_logits(e->dbatch, idx, true);
             if (llama_process(e->lctx, LLAMA_PROCESS_TYPE_DECODE, e->dbatch) != 0) {
                 LOGE("decode failed (cancelled?)");
+                if (!e->cancel.load()) e->last_error = "генерация текста сорвалась на " + std::to_string(i + 1) + "-м слове";
                 failed = e->cancel.load();
                 break;
             }
@@ -268,7 +287,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
 
     e->busy = false;
 
-    if (e->cancel.load()) return nullptr; // отмена
+    if (e->cancel.load()) {
+        e->last_error = "операция отменена";
+        return nullptr;
+    }
     if (failed && out.empty()) return nullptr;
 
     jbyteArray arr = env->NewByteArray((jsize) out.size());
@@ -280,6 +302,21 @@ JNIEXPORT void JNICALL
 Java_ru_zavod_naryadfoto_AiEngine_nativeCancel(JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
     auto * e = reinterpret_cast<Engine *>(handle);
     if (e) e->cancel = true;
+}
+
+// человекочитаемая причина последнего сбоя распознавания (null если сбоя не было)
+JNIEXPORT jstring JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeLastError(JNIEnv * env, jobject /*thiz*/, jlong handle) {
+    auto * e = reinterpret_cast<Engine *>(handle);
+    if (!e || e->last_error.empty()) return nullptr;
+    return env->NewStringUTF(e->last_error.c_str());
+}
+
+// человекочитаемая причина последнего сбоя загрузки движка в ОЗУ
+JNIEXPORT jstring JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeInitError(JNIEnv * env, jobject /*thiz*/) {
+    if (g_init_error.empty()) return nullptr;
+    return env->NewStringUTF(g_init_error.c_str());
 }
 
 JNIEXPORT void JNICALL

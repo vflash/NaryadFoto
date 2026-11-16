@@ -11,13 +11,14 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
 /**
  * Оффлайн-ИИ прямо на телефоне: llama.cpp + LFM3-VL (GGUF, только CPU, arm64).
- * Никакой сети: файлы модели пользователь скачивает сам на компьютере и
- * импортирует сюда через выбор файла; дальше модель живёт в памяти телефона.
+ * Файлы модели приложение скачивает само (сеть — только ради этого скачивания,
+ * см. DownloadService) либо принимает с файлов; дальше модель живёт в памяти телефона.
  */
 class AiEngine(private val appContext: Context) {
 
@@ -97,28 +98,44 @@ class AiEngine(private val appContext: Context) {
         }
 
     /**
-     * Скачивает файл модели по ссылке (только http/https). Отменяется отменой
-     * корутины вызывающего; полуфайл при этом удаляется.
+     * Скачивает файл модели по ссылке (только http/https), возобновляемо:
+     * полуфайл остаётся на диске при обрыве, отмене, закрытии приложения или
+     * перезагрузке телефона, и следующий вызов продолжает с того же места
+     * (заголовок Range). Отменяется отменой корутины вызывающего.
      */
-    suspend fun download(url: String, asMmproj: Boolean, onProgress: (Long, Long) -> Unit): Boolean =
+    suspend fun downloadResumable(url: String, asMmproj: Boolean, onProgress: (Long, Long) -> Unit): Boolean =
         withContext(Dispatchers.IO) {
             val dst = if (asMmproj) mmprojFile else modelFile
             val tmp = File(dst.absolutePath + ".download")
+            val have = tmp.length()
             try {
                 val conn = URL(url).openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = true
                 conn.connectTimeout = 15000
                 conn.readTimeout = 30000
+                if (have > 0) conn.setRequestProperty("Range", "bytes=$have-")
                 conn.connect()
-                if (conn.responseCode != 200) {
+                val code = conn.responseCode
+                if (code == 416 && have > 0) {
+                    // полуфайл уже не совпадает с тем, что умеет сервер — начинаем заново
+                    conn.disconnect()
+                    tmp.delete()
+                    return@withContext downloadResumable(url, asMmproj, onProgress)
+                }
+                if (code != 200 && code != 206) {
                     conn.disconnect()
                     return@withContext false
                 }
-                val total = conn.contentLengthLong
+                val append = code == 206 && have > 0
+                if (!append) tmp.delete()
+                val total = if (append) {
+                    conn.getHeaderField("Content-Range")?.substringAfterLast('/', "")?.toLongOrNull()
+                        ?: (have + conn.contentLengthLong)
+                } else conn.contentLengthLong
+                var done = if (append) have else 0L
                 conn.inputStream.use { src ->
-                    tmp.outputStream().use { out ->
+                    FileOutputStream(tmp, append).use { out ->
                         val buf = ByteArray(1 shl 16)
-                        var done = 0L
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val n = src.read(buf)
@@ -139,11 +156,9 @@ class AiEngine(private val appContext: Context) {
                 dst.delete()
                 tmp.renameTo(dst)
             } catch (e: CancellationException) {
-                tmp.delete()
-                throw e
+                throw e // полуфайл сохраняем — скачивание продолжится позже
             } catch (e: Exception) {
-                tmp.delete()
-                false
+                false // полуфайл сохраняем ради возобновления; мусор сотрёт проверка размера
             }
         }
 
@@ -155,11 +170,21 @@ class AiEngine(private val appContext: Context) {
         -1L
     }
 
+    /** Человекочитаемая причина последней неудачи (для показа в интерфейсе). */
+    var lastError: String? = null
+        private set
+    var initError: String? = null
+        private set
+
     suspend fun load(): Boolean = withContext(Dispatchers.IO) {
         if (handle != 0L) return@withContext true
-        if (!modelReady()) return@withContext false
+        if (!modelReady()) {
+            initError = "файлы модели ещё не скачаны на телефон"
+            return@withContext false
+        }
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
         handle = nativeInit(modelFile.absolutePath, mmprojFile.absolutePath, threads)
+        initError = if (handle == 0L) runCatching { nativeInitError() }.getOrNull() else null
         handle != 0L
     }
 
@@ -174,10 +199,19 @@ class AiEngine(private val appContext: Context) {
         if (handle != 0L) nativeCancel(handle)
     }
 
-    /** Текст распознавания; null — ошибка или отмена. */
+    /** Текст распознавания; null — ошибка или отмена (причина в [lastError]). */
     suspend fun recognize(image: File, prompt: String): String? = withContext(Dispatchers.IO) {
-        if (handle == 0L) return@withContext null
-        val bytes = nativeRecognize(handle, image.absolutePath, prompt, 320) ?: return@withContext null
+        if (handle == 0L) {
+            lastError = "модель не загружена в память телефона"
+            return@withContext null
+        }
+        lastError = null
+        val bytes = nativeRecognize(handle, image.absolutePath, prompt, 320)
+        if (bytes == null) {
+            lastError = runCatching { nativeLastError(handle) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                ?: "ошибка или отмена"
+            return@withContext null
+        }
         String(bytes, Charsets.UTF_8).trim().ifEmpty { null }
     }
 
@@ -185,4 +219,6 @@ class AiEngine(private val appContext: Context) {
     external fun nativeRecognize(handle: Long, imagePath: String, prompt: String, nPredict: Int): ByteArray?
     external fun nativeCancel(handle: Long)
     external fun nativeUnload(handle: Long)
+    external fun nativeLastError(handle: Long): String?
+    external fun nativeInitError(): String?
 }

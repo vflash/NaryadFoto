@@ -154,15 +154,16 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                 val p = photos.getOrNull(pagerState.currentPage) ?: return@IconButton
                 aiPhoto = p
                 if (!graph.ai.modelReady()) {
-                    aiMsg = "ИИ-модель ещё не загружена. Скачайте файлы модели на компьютер, перенесите " +
-                        "на телефон и откройте «ИИ-модель» (звёздочка вверху списка заданий)."
+                    aiMsg = "ИИ-модели на телефоне ещё нет. Открой «ИИ-модель» (звёздочка вверху списка " +
+                        "заданий) и нажми «Скачать модель» и «Скачать mmproj» — приложение скачает их само."
                     aiStage = "msg"
                 } else {
                     scope.launch {
                         aiStage = "load"
                         if (!graph.ai.load()) {
                             aiStage = "msg"
-                            aiMsg = "Не удалось загрузить модель в память телефона — не хватило ОЗУ."
+                            aiMsg = "Не удалось загрузить модель в память телефона: " +
+                                (graph.ai.initError ?: "не хватило ОЗУ")
                         } else {
                             aiStage = "run"
                             val prompt = if (p.kind == PhotoKind.RESULT) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
@@ -172,7 +173,8 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                                 aiStage = "result"
                             } else {
                                 aiStage = "msg"
-                                aiMsg = "Распознавание не получилось: ошибка или отменено."
+                                aiMsg = "Распознавание не получилось: " +
+                                    (graph.ai.lastError ?: "ошибка или отмена")
                             }
                         }
                     }

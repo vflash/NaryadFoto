@@ -1,6 +1,9 @@
 package ru.zavod.naryadfoto.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -9,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -27,6 +31,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,27 +40,50 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 import ru.zavod.naryadfoto.AiEngine
 import ru.zavod.naryadfoto.AppGraph
+import ru.zavod.naryadfoto.DownloadService
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
     val ai = graph.ai
     val scope = rememberCoroutineScope()
-    var stage by remember { mutableStateOf("idle") } // idle | copy | load
+    val context = LocalContext.current
+    // этапы локальных операций: idle | copy | load (скачивание живёт в DownloadService)
+    var stage by remember { mutableStateOf("idle") }
     var copyingMmproj by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
-    var dlJob: Job? by remember { mutableStateOf(null) }
     var loaded by remember { mutableStateOf(ai.isLoaded()) }
     var message by remember { mutableStateOf<String?>(null) }
+    val dl by DownloadService.state.collectAsState()
 
     val coreOk = ai.coreOk()
+
+    // уведомления о скачивании на Android 13+ надо явно разрешить
+    val askNotif = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    LaunchedEffect(dl.result) {
+        when (dl.result) {
+            "ok" -> message = if (dl.mmproj) "mmproj скачан" else "Модель скачана — нажми «Загрузить модель в память»"
+            "fail" -> message = "Скачать не удалось — проверь ссылку, сеть и свободное место. " +
+                "Уже скачанное сохранено: при повторном нажатии продолжится с того же места."
+            "cancel" -> message = "Скачивание прервано — продолжится с того же места при повторном нажатии."
+        }
+    }
 
     fun startImport(uri: Uri?, asMmproj: Boolean) {
         if (uri == null) return
@@ -85,33 +114,8 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
             asMmproj -> listOf(AiEngine.MMPROJ_URL, AiEngine.MMPROJ_URL_MIRROR)
             else -> listOf(AiEngine.MODEL_URL, AiEngine.MODEL_URL_MIRROR)
         }
-        dlJob = scope.launch {
-            try {
-                copyingMmproj = asMmproj
-                stage = "download"
-                var ok = false
-                for (u in targets) {
-                    ok = ai.download(u, asMmproj) { d, t ->
-                        progress = if (t > 0) {
-                            "Скачивание: ${d * 100 / t}% (${d / (1 shl 20)} из ${t / (1 shl 20)} МБ)"
-                        } else {
-                            "Скачивание: ${d / (1 shl 20)} МБ"
-                        }
-                    }
-                    if (ok) break
-                }
-                message = if (ok) {
-                    if (asMmproj) "mmproj скачан" else "Модель скачана"
-                } else {
-                    "Скачать не удалось — проверь ссылку, сеть или свободное место"
-                }
-            } catch (e: CancellationException) {
-                message = "Скачивание отменено"
-            } finally {
-                stage = "idle"
-                progress = ""
-            }
-        }
+        message = null
+        DownloadService.start(context, targets, asMmproj)
     }
 
     val pickModel = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
@@ -141,76 +145,13 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        when {
-                            coreOk -> "ИИ-движок встроен и готов к работе"
-                            !AiEngine.ABI_OK -> "Телефон не подходит: нужен 64-битный Android (процессор arm64)"
-                            else -> "ИИ-движок не встроен в эту сборку APK"
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                    Text(
-                        "ОЗУ телефона: ${ai.totalRamMb()} МБ — модели нужно около 2 ГБ свободной памяти",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        "Модель LFM3-VL: " +
-                            if (ai.modelFileReady()) "загружена, ${ai.modelFile.length() / (1 shl 20)} МБ" else "не выбрана",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        "Проекция mmproj (распознавание картинок): " +
-                            if (ai.mmprojFileReady()) "загружена, ${ai.mmprojFile.length() / (1 shl 20)} МБ" else "не выбрана",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            }
-
-            OutlinedTextField(
-                value = url,
-                onValueChange = { url = it },
-                label = { Text("Своя ссылка на .gguf (необязательно)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    enabled = stage == "idle" && coreOk,
-                    onClick = { startDownload(false) },
-                ) { Text(if (stage == "download" && !copyingMmproj) "Скачиваем…" else "Скачать модель") }
-                Button(
-                    enabled = stage == "idle" && coreOk,
-                    onClick = { startDownload(true) },
-                ) { Text(if (stage == "download" && copyingMmproj) "Скачиваем…" else "Скачать mmproj") }
-            }
-
-            Button(
-                enabled = stage == "idle" && coreOk,
-                onClick = { pickModel.launch("*/*") },
-            ) { Text(if (stage == "copy" && !copyingMmproj) "Копируем модель…" else "Выбрать модель LFM3-VL (.gguf)") }
-
-            Button(
-                enabled = stage == "idle" && coreOk,
-                onClick = { pickMmproj.launch("*/*") },
-            ) { Text(if (stage == "copy" && copyingMmproj) "Копируем mmproj…" else "Выбрать проекцию mmproj (.gguf)") }
-
-            if (stage == "copy" || stage == "download") {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(progress, style = MaterialTheme.typography.bodySmall)
-            }
-            if (stage == "download") {
-                OutlinedButton(onClick = { dlJob?.cancel() }) { Text("Отменить скачивание") }
-            }
-
+            // главное действие — сразу бросается в глаза; неактивно, когда загрузка невозможна
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(
-                    enabled = stage == "idle" && coreOk && ai.modelReady() && !loaded,
+                    enabled = coreOk && ai.modelReady() && !loaded && stage != "load",
                     onClick = {
                         scope.launch {
                             stage = "load"
@@ -220,7 +161,8 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
                             message = if (ok) {
                                 "Модель в памяти — кнопка «Распознать» появилась при просмотре фото"
                             } else {
-                                "Не удалось загрузить модель в память — не хватило ОЗУ или файлы повреждены"
+                                "Не удалось загрузить модель в память: " +
+                                    (ai.initError ?: "не хватило ОЗУ или файлы повреждены")
                             }
                         }
                     },
@@ -231,19 +173,104 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
                         loaded = false
                     }) { Text("Выгрузить") }
                 }
-                if (stage == "load") CircularProgressIndicator()
+                if (stage == "load") CircularProgressIndicator(Modifier.size(24.dp))
+            }
+
+            // крупное и заметное состояние: что скачано, что в памяти
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        when {
+                            !coreOk ->
+                                if (!AiEngine.ABI_OK) "Телефон не подходит: нужен 64-битный Android (процессор arm64)"
+                                else "ИИ-движок не встроен в эту сборку APK"
+                            loaded -> "✓ Модель в памяти — кнопка «Распознать» (звёздочка) работает в просмотрщике фото"
+                            ai.modelReady() -> "Модель скачана, но в память ещё не загружена — нажми кнопку выше"
+                            ai.modelFileReady() || ai.mmprojFileReady() ->
+                                "Файлы скачаны только наполовину — докачай второй файл ниже"
+                            else -> "Модели на телефоне ещё нет — скачай её кнопками ниже"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (loaded) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        "Модель LFM3-VL: " +
+                            if (ai.modelFileReady()) "✓ скачана (${ai.modelFile.length() / (1 shl 20)} МБ)"
+                            else "— ещё не скачана",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        "Проекция mmproj (распознавание картинок): " +
+                            if (ai.mmprojFileReady()) "✓ скачана (${ai.mmprojFile.length() / (1 shl 20)} МБ)"
+                            else "— ещё не скачана",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        "ОЗУ телефона: ${ai.totalRamMb()} МБ — модели нужно около 2 ГБ свободной",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
             message?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                Text(it, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.primary)
+            }
+
+            if (dl.running) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(
+                    "Скачивание ${if (dl.mmproj) "mmproj" else "модели"}: " +
+                        (if (dl.total > 0) "${dl.done * 100 / dl.total}% " else "") +
+                        "(${dl.done / (1 shl 20)} из ${maxOf(dl.total, 0) / (1 shl 20)} МБ) — " +
+                        "можно закрыть экран, прогресс будет в уведомлении",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedButton(onClick = { DownloadService.cancel(context) }) { Text("Отменить скачивание") }
+            } else {
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("Своя ссылка на .gguf (необязательно)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = coreOk,
+                        onClick = { startDownload(false) },
+                    ) { Text("Скачать модель") }
+                    Button(
+                        enabled = coreOk,
+                        onClick = { startDownload(true) },
+                    ) { Text("Скачать mmproj") }
+                }
+            }
+
+            Button(
+                enabled = coreOk,
+                onClick = { pickModel.launch("*/*") },
+            ) { Text(if (stage == "copy" && !copyingMmproj) "Копируем модель…" else "Выбрать модель LFM3-VL (.gguf)") }
+
+            Button(
+                enabled = coreOk,
+                onClick = { pickMmproj.launch("*/*") },
+            ) { Text(if (stage == "copy" && copyingMmproj) "Копируем mmproj…" else "Выбрать проекцию mmproj (.gguf)") }
+
+            if (stage == "copy") {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(progress, style = MaterialTheme.typography.bodySmall)
             }
 
             Card(Modifier.fillMaxWidth()) {
                 Text(
                     "Как получить модель (сеть нужна только на время скачивания, " +
                         "распознавание работает оффлайн):\n" +
-                        "1. Просто нажать «Скачать модель» и «Скачать mmproj» — приложение само " +
-                        "возьмёт файлы с Hugging Face, а если он недоступен — с зеркала hf-mirror.com.\n" +
+                        "1. Нажать «Скачать модель» и «Скачать mmproj» — приложение само возьмёт файлы " +
+                        "с Hugging Face, а если он недоступен — с зеркала hf-mirror.com. Скачивание " +
+                        "переживает закрытие приложения и перезагрузку телефона: после обрыва " +
+                        "продолжится с того же места.\n" +
                         "2. Или вписать свою ссылку на .gguf в поле выше (например, другая квантизация " +
                         "или другая модель).\n" +
                         "3. Или скачать файлы на компьютере, переписать на телефон и выбрать кнопками " +
