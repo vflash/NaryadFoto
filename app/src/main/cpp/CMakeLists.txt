@@ -18,6 +18,12 @@ set(LLAMA_SUBPROCESS    OFF CACHE BOOL "" FORCE)
 set(MTMD_VIDEO          OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP         OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE         OFF CACHE BOOL "" FORCE)
+# скорость: в этой версии llama.cpp подбор ARM-инструкций на ходу есть только
+# для десктопа (GGML_CPU_ALL_VARIANTS), на Android решают флаги компиляции.
+# Без dotprod/i8MM квантованные слои считаются в разы медленнее, а целевой
+# телефон (Snapdragon 8+ Gen 1 и все флагманы 2019+) эти инструкции имеет.
+# Ровно поэтому AiEngine перед загрузкой модели проверяет их наличие в телефоне.
+set(GGML_CPU_ARM_ARCH   "armv8.2-a+dotprod+i8mm" CACHE STRING "" FORCE)
 
 add_subdirectory(${LLAMA_ROOT} ${CMAKE_CURRENT_BINARY_DIR}/llama.cpp EXCLUDE_FROM_ALL)
 

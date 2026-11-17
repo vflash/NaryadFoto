@@ -33,6 +33,15 @@ class AiEngine(private val appContext: Context) {
         /** Библиотека собрана только под 64-бит ARM — это современные телефоны. */
         val ABI_OK: Boolean = Build.SUPPORTED_ABIS.any { it.startsWith("arm64") }
 
+        // ядра ggml собраны с dotprod/i8MM — на старом arm64 без них был бы вылет,
+        // поэтому такая библиотека считается пригодной только для современных ядер;
+        // не смогли прочитать cpuinfo — считаем современным (эталонный телефон умеет)
+        private val SIMD_OK: Boolean = runCatching {
+            val feat = Regex("(?m)^Features\\s*:\\s*(.*)$")
+                .find(File("/proc/cpuinfo").readText())?.groupValues?.get(1) ?: ""
+            feat.isBlank() || (feat.contains("asimddp") && feat.contains("i8mm"))
+        }.getOrDefault(true)
+
         // официальные зеркала модели (HF + резервное hf-mirror);
         // QAD-Q4_0 — квант, парный к mmproj Q8_0, иначе распознавание сбоит
         const val MODEL_URL = "https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-QAD-Q4_0.gguf"
@@ -83,7 +92,7 @@ class AiEngine(private val appContext: Context) {
     fun modelFileReady(): Boolean = readyWithLen(modelFile, 100L * 1024 * 1024)
     fun mmprojFileReady(): Boolean = readyWithLen(mmprojFile, 20L * 1024 * 1024)
     fun modelReady(): Boolean = modelFileReady() && mmprojFileReady()
-    fun coreOk(): Boolean = LIB_OK && ABI_OK
+    fun coreOk(): Boolean = LIB_OK && ABI_OK && SIMD_OK
     fun isLoaded(): Boolean = handle != 0L
 
     /** Всего ОЗУ в телефоне, МБ — модели нужно примерно 2 ГБ. */
@@ -224,7 +233,9 @@ class AiEngine(private val appContext: Context) {
             initError = "файлы модели ещё не скачаны на телефон"
             return@withContext false
         }
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+        // лишние потоки на big.LITTLE попадают на слабые ядра и тормозят барьеры
+        // между слоями; на эталонном телефоне (Snapdragon 8+ Gen 1) быстрых ядер 4
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         handle = nativeInit(modelFile.absolutePath, mmprojFile.absolutePath, threads)
         initError = if (handle == 0L) runCatching { nativeInitError() }.getOrNull() else null
         handle != 0L
