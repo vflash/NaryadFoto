@@ -185,8 +185,12 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                                 (graph.ai.initError ?: "не хватило ОЗУ")
                         } else {
                             aiStage = "run"
-                            val prompt = if (p.kind == PhotoKind.RESULT) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
-                            val text = graph.ai.recognize(graph.repo.fileOf(p), prompt)
+                            // тип фото выбирает и промпт, и лимит визуальных токенов:
+                            // прибору крупные цифры важнее деталей кадра, листу — общий смысл
+                            val isResult = p.kind == PhotoKind.RESULT
+                            val prompt = if (isResult) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
+                            val maxTokens = if (isResult) AiEngine.IMAGE_TOKENS_RESULT else AiEngine.IMAGE_TOKENS_SHEET
+                            val text = graph.ai.recognize(graph.repo.fileOf(p), prompt, maxTokens)
                             if (text != null) {
                                 aiText = text
                                 aiStage = "result"

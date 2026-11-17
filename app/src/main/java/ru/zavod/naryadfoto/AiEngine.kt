@@ -57,6 +57,16 @@ class AiEngine(private val appContext: Context) {
         const val PROMPT_RESULT =
             "Это фото показаний измерительного прибора или датчика. По-русски назови тип прибора, " +
                 "что он измеряет, и приведи все видимые числовые показания с единицами измерения. Кратко."
+
+        // Целевой лимит визуальных токенов по типу фото (уходит в nativeRecognize):
+        // кодировщик снимка и предзаполнение растут с числом токенов, 1024 на
+        // эталонном телефоне давало «Обрабатываем снимок» дольше 100 с. 512 —
+        // смысл скана и крупные цифры приборов читаются стабильно (замеры ПК),
+        // а 256 уже путал цифры на приборе (tmp_llamaprobe/run_d256.log).
+        // Лимиты поджимают снимок в native (image_max_tokens mtmd задаётся
+        // только при инициализации контекста, per-call меняется сжатием фото).
+        const val IMAGE_TOKENS_SHEET = 512
+        const val IMAGE_TOKENS_RESULT = 512
     }
 
     private val aiDir = File(appContext.filesDir, "ai").apply { mkdirs() }
@@ -263,8 +273,12 @@ class AiEngine(private val appContext: Context) {
         if (handle != 0L) nativeCancel(handle)
     }
 
-    /** Текст распознавания; null — ошибка или отмена (причина в [lastError]). */
-    suspend fun recognize(image: File, prompt: String): String? = withContext(Dispatchers.IO) {
+    /**
+     * Текст распознавания; null — ошибка или отмена (причина в [lastError]).
+     * [imageMaxTokens] — целевой лимит визуальных токенов этого типа фото
+     * (IMAGE_TOKENS_*): чем меньше, тем быстрее этап «Обрабатываем снимок».
+     */
+    suspend fun recognize(image: File, prompt: String, imageMaxTokens: Int): String? = withContext(Dispatchers.IO) {
         if (handle == 0L) {
             lastError = "модель не загружена в память телефона"
             return@withContext null
@@ -288,9 +302,11 @@ class AiEngine(private val appContext: Context) {
             }
         }
         val bytes = try {
-            // 160 токенов: промпт просит 3–4 коротких предложения, ответ укладывается
-            // с запасом; лишний хвост генерации на телефоне — это десятки лишних секунд
-            nativeRecognize(handle, image.absolutePath, prompt, 160)
+            // 96 токенов: «размышление» теперь выключено (thinking-off в native),
+            // а промпт просит 3–4 коротких предложения или список показаний —
+            // ответ укладывается; прежние 160 съедал внутренний черновик, а
+            // лишний хвост генерации на телефоне — десятки лишних секунд
+            nativeRecognize(handle, image.absolutePath, prompt, 96, imageMaxTokens)
         } finally {
             poll.cancel()
             runCatching { poll.join() } // опросчик должен точно завершиться до выгрузки модели
@@ -305,7 +321,7 @@ class AiEngine(private val appContext: Context) {
     }
 
     external fun nativeInit(modelPath: String, mmprojPath: String, nThreads: Int): Long
-    external fun nativeRecognize(handle: Long, imagePath: String, prompt: String, nPredict: Int): ByteArray?
+    external fun nativeRecognize(handle: Long, imagePath: String, prompt: String, nPredict: Int, imageMaxTokens: Int): ByteArray?
     external fun nativeCancel(handle: Long)
     external fun nativeUnload(handle: Long)
     external fun nativeProgress(handle: Long): Long

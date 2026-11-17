@@ -4,8 +4,10 @@
 #include <jni.h>
 #include <android/log.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <thread>
 #include <string>
@@ -81,6 +83,61 @@ bool mtmd_eval_cb(ggml_tensor * /*t*/, bool ask, void * user_data) {
     return !e->cancel.load(std::memory_order_relaxed);
 }
 
+// предварительное сжатие снимка под целевой лимит визуальных токенов.
+// У LFM3-VL patch 16 и merge 2 (метаданные mmproj.gguf): на один визуальный
+// токен уходит 16*2*16*2 = 1024 пикселя снимка, стороны выравниваются
+// решателем до кратных 32. Бюджет с запасом 0.9 гарантирует, что после
+// выравнивания число токенов не превысит целевое. Возвращает новый bitmap
+// (владелец — вызывающий) или nullptr, если снимок уже укладывается в лимит.
+// Лимит image_max_tokens в mtmd задаётся только при инициализации контекста,
+// сеттера в API нет — поэтому per-call лимит делается сжатием снимка.
+mtmd_bitmap * downscale_bitmap(const mtmd_bitmap * src, int max_tokens) {
+    const uint32_t nx = mtmd_bitmap_get_nx(src);
+    const uint32_t ny = mtmd_bitmap_get_ny(src);
+    const double budget = (double) max_tokens * (16.0 * 2.0 * 16.0 * 2.0) * 0.9;
+    if ((double) nx * (double) ny <= budget) return nullptr;
+    const double scale = std::sqrt(budget / ((double) nx * (double) ny));
+    uint32_t w = (uint32_t) (std::floor(nx * scale / 32.0) * 32.0);
+    uint32_t h = (uint32_t) (std::floor(ny * scale / 32.0) * 32.0);
+    if (w < 32) w = 32;
+    if (h < 32) h = 32;
+    if (w >= nx && h >= ny) return nullptr;
+
+    const unsigned char * s = mtmd_bitmap_get_data(src);
+    std::vector<unsigned char> dst((size_t) w * h * 3);
+    // box-фильтр: пиксел приёмника — среднее своего прямоугольника источника;
+    // при уменьшении в разы цифры остаются читаемыми, в отличие от выборки
+    for (uint32_t y = 0; y < h; y++) {
+        const double fy0 = (double) y * ny / h;
+        const double fy1 = (double) (y + 1) * ny / h;
+        const uint32_t iy0 = (uint32_t) fy0;
+        const uint32_t iy1 = (uint32_t) std::max(std::ceil(fy1), fy0 + 1.0);
+        for (uint32_t x = 0; x < w; x++) {
+            const double fx0 = (double) x * nx / w;
+            const double fx1 = (double) (x + 1) * nx / w;
+            const uint32_t ix0 = (uint32_t) fx0;
+            const uint32_t ix1 = (uint32_t) std::max(std::ceil(fx1), fx0 + 1.0);
+            double r = 0, g = 0, b = 0;
+            size_t n = 0;
+            for (uint32_t sy = iy0; sy < iy1 && sy < ny; sy++) {
+                const unsigned char * row = s + (size_t) sy * nx * 3;
+                for (uint32_t sx = ix0; sx < ix1 && sx < nx; sx++) {
+                    r += row[sx * 3 + 0];
+                    g += row[sx * 3 + 1];
+                    b += row[sx * 3 + 2];
+                    n++;
+                }
+            }
+            if (n == 0) n = 1;
+            unsigned char * d = &dst[((size_t) y * w + x) * 3];
+            d[0] = (unsigned char) (r / n + 0.5);
+            d[1] = (unsigned char) (g / n + 0.5);
+            d[2] = (unsigned char) (b / n + 0.5);
+        }
+    }
+    return mtmd_bitmap_init(w, h, dst.data());
+}
+
 std::string jstring_to_utf8(JNIEnv * env, jstring s) {
     const char * c = env->GetStringUTFChars(s, nullptr);
     std::string out(c ? c : "");
@@ -147,10 +204,11 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     mtp.progress_callback_user_data = e;
     mtp.cb_eval = mtmd_eval_cb;
     mtp.cb_eval_user_data = e;
-    // скорость: метаданные mmproj разрешают гигантский снимок (~3000 визуальных
-    // токенов) — attention кодировщика квадратична, и обработка фото глотает
-    // минуту на телефоне. 1024 токенов: кодировщик ~в 9 раз меньше работы,
-    // чтение фото ~в 3 раза; смысл скана и показания приборов читаются и так
+    // абсолютный потолок визуальных токенов: метаданные mmproj разрешают
+    // гигантский снимок (~3000 визуальных токенов) — attention кодировщика
+    // квадратична, и обработка фото глотает минуту на телефоне. Типовые цели
+    // ниже (512 по типу фото) передаются в nativeRecognize, там снимок
+    // поджимается до нужного числа пикселей.
     mtp.image_max_tokens = 1024;
 
     e->mctx = mtmd_init_from_file(mmproj.c_str(), e->model, mtp);
@@ -172,7 +230,8 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
 // Возвращает UTF-8 байты ответа; nullptr (null из Kotlin) — ошибка или отмена.
 JNIEXPORT jbyteArray JNICALL
 Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
-        JNIEnv * env, jobject /*thiz*/, jlong handle, jstring imagePath, jstring prompt, jint nPredict) {
+        JNIEnv * env, jobject /*thiz*/, jlong handle, jstring imagePath, jstring prompt,
+        jint nPredict, jint imageMaxTokens) {
 
     auto * e = reinterpret_cast<Engine *>(handle);
     if (!e || !e->lctx || !e->mctx) return nullptr;
@@ -199,6 +258,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
 
     const std::string imgPath = jstring_to_utf8(env, imagePath);
     const std::string promptStr = jstring_to_utf8(env, prompt);
+    // целевой лимит визуальных токенов (Kotlin подбирает по типу фото);
+    // рамки те же, что у абсолютного потолка mtp.image_max_tokens ниже
+    int imgTok = imageMaxTokens;
+    if (imgTok < 64 || imgTok > 1024) imgTok = 1024;
 
     do { // единый выход по ошибке
         // 1) картинка
@@ -210,70 +273,40 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
             failed = true;
             break;
         }
+        // прижимаем снимок к лимиту этого типа фото: кодировщик — почти всё
+        // время этапа «Обрабатываем снимок», и его работа растёт с числом токенов
+        mtmd_bitmap * scaled = downscale_bitmap(media.bitmap, imgTok);
+        const mtmd_bitmap * useBitmap = scaled ? scaled : media.bitmap;
 
-        // 2) шаблон чата с маркером_media перед запросом
-        const char * tmpl = llama_model_chat_template(e->model, nullptr);
-        if (!tmpl) {
-            LOGE("model has no chat template");
-            mtmd_bitmap_free(media.bitmap);
-            failed = true;
-            break;
-        }
-        std::string content = std::string(mtmd_default_marker()) + "\n" + promptStr;
-        llama_chat_message msg{ "user", content.c_str() };
-        std::vector<char> buf(8192);
-        int32_t tlen = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), (int32_t) buf.size());
-        if (tlen < 0) {
-            LOGE("chat template failed: %d", tlen);
-            e->last_error = "шаблон чата модели не поддерживается (код " + std::to_string(tlen) + ")";
-            mtmd_bitmap_free(media.bitmap);
-            failed = true;
-            break;
-        }
-        if (tlen > (int32_t) buf.size()) {
-            buf.resize(tlen * 2);
-            tlen = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), (int32_t) buf.size());
-            if (tlen < 0) {
-                e->last_error = "шаблон чата не помещается в буфер (код " + std::to_string(tlen) + ")";
-                mtmd_bitmap_free(media.bitmap);
-                failed = true;
-                break;
-            }
-        }
-        std::string formatted(buf.data(), tlen);
+        // 2) промпт собираем вручную — ровно по формату thinking-off, проверенному
+        // на ПК (tmp_llamaprobe/full_prompt_thinkoff.txt). Чат-шаблон GGUF включает
+        // «размышление» (<think>…) по умолчанию, а llama_chat_apply_template не
+        // умеет передать enable_thinking=false: весь бюджет генерации уходил во
+        // внутренний черновик, до ответа дело не доходило. Модель зафиксирована
+        // (пара GGUF сверяется по точному размеру), поэтому формат постоянен.
+        // BOS здесь — литеральный <|startoftext|>: в GGUF add_bos_token=false,
+        // так что add_special токенизатора ничего лишнего не добавит.
+        std::string pre  = std::string("<|startoftext|><|im_start|>user\n") + mtmd_default_marker() + "\n";
+        std::string post = promptStr + "<|im_end|>\n<|im_start|>assistant\n<think></think>";
 
-        // 3) режем по маркеру: [текст] <картинка> [текст]
-        const std::string marker = mtmd_default_marker();
-        std::vector<std::string> segments;
-        size_t start = 0, pos;
-        while ((pos = formatted.find(marker, start)) != std::string::npos) {
-            segments.push_back(formatted.substr(start, pos - start));
-            start = pos + marker.size();
-        }
-        segments.push_back(formatted.substr(start));
-        if (segments.size() != 2) {
-            LOGE("unexpected marker count: %zu", segments.size() - 1);
-            e->last_error = "шаблон чата дал " + std::to_string((int) segments.size() - 1) + " медиа-меток, ожидалась одна";
-            mtmd_bitmap_free(media.bitmap);
-            failed = true;
-            break;
-        }
-
-        mtmd_input_text t0{ segments[0].data(), segments[0].size(), false, true };
-        mtmd_input_text t1{ segments[1].data(), segments[1].size(), false, true };
-        const mtmd_input_part parts[3] = { { &t0, nullptr }, { nullptr, media.bitmap }, { &t1, nullptr } };
+        mtmd_input_text t0{ pre.data(), pre.size(), false, true };
+        mtmd_input_text t1{ post.data(), post.size(), false, true };
+        const mtmd_input_part parts[3] = { { &t0, nullptr }, { nullptr, useBitmap }, { &t1, nullptr } };
         const mtmd_input_part * parts_ptr[3] = { &parts[0], &parts[1], &parts[2] };
 
-        // 4) новая последовательность: чистим KV, токенизируем, прогоняем промпт
+        // 3) новая последовательность: чистим KV, токенизируем, прогоняем промпт
         llama_memory_clear(llama_get_memory(e->lctx), true);
 
         mtmd_input_chunks * chunks = mtmd_input_chunks_init();
         int32_t res = mtmd_tokenize_from_parts(e->mctx, chunks, parts_ptr, 3, /*add_special*/ true);
+        // снимок нужен только токенизатору (готовит визуальные токены); выгружаем
+        // до долгого encode — меньше пик ОЗУ, дальше живут только chunks
+        mtmd_bitmap_free(media.bitmap);
+        if (scaled) mtmd_bitmap_free(scaled);
         if (res != 0) {
             LOGE("mtmd_tokenize_from_parts failed: %d", res);
             e->last_error = "сбой разбиения текста и картинки (код " + std::to_string(res) + ")";
             mtmd_input_chunks_free(chunks);
-            mtmd_bitmap_free(media.bitmap);
             failed = true;
             break;
         }
@@ -306,7 +339,6 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
             e->prog_phase = 2;
         }
         mtmd_input_chunks_free(chunks);
-        mtmd_bitmap_free(media.bitmap);
         if (res != 0) {
             LOGE("prompt eval failed (cancelled?) res=%d", res);
             e->last_error = "модель не смогла обработать запрос (код " + std::to_string(res) + ") — вероятно, не хватило ОЗУ";
