@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import ru.zavod.naryadfoto.AiEngine
 import ru.zavod.naryadfoto.AppGraph
@@ -72,6 +73,14 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
     var aiPhoto by remember { mutableStateOf<Photo?>(null) }
     var aiCancelling by remember { mutableStateOf(false) }
     val aiProg by graph.ai.progress.collectAsState()
+    // честный секундомер этапа: по нему видно, «замерло» или просто медленно
+    var aiSeconds by remember { mutableIntStateOf(0) }
+    LaunchedEffect(aiStage) {
+        if (aiStage == "run") {
+            aiSeconds = 0
+            while (true) { delay(1000); aiSeconds++ }
+        }
+    }
     val scope = rememberCoroutineScope()
 
     val photos by produceState(initialValue = emptyList<Photo>(), photoId) {
@@ -272,7 +281,7 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                             1 -> {
                                 LinearProgressIndicator(Modifier.fillMaxWidth())
                                 Text(
-                                    "Обрабатываем снимок — обычно десятки секунд…",
+                                    "Обрабатываем снимок — уже ${aiSeconds} с…",
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                             }
@@ -281,14 +290,14 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                                 LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
                                 Text(
                                     "Модель читает фото и пишет ответ: ${p.a} из ${p.b} токенов " +
-                                        "(${p.a * 100 / p.b}%)",
+                                        "(${p.a * 100 / p.b}%), всего ${aiSeconds} с",
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                             }
                             else -> {
                                 LinearProgressIndicator(Modifier.fillMaxWidth())
                                 Text(
-                                    "ИИ начинает работу — на обычном телефоне всё занимает 1–3 минуты.",
+                                    "ИИ начинает работу — уже ${aiSeconds} с…",
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                             }
