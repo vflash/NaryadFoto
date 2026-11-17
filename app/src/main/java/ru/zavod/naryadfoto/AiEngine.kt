@@ -277,7 +277,9 @@ class AiEngine(private val appContext: Context) {
             }
         }
         val bytes = try {
-            nativeRecognize(handle, image.absolutePath, prompt, 320)
+            // 160 токенов: промпт просит 3–4 коротких предложения, ответ укладывается
+            // с запасом; лишний хвост генерации на телефоне — это десятки лишних секунд
+            nativeRecognize(handle, image.absolutePath, prompt, 160)
         } finally {
             poll.cancel()
             runCatching { poll.join() } // опросчик должен точно завершиться до выгрузки модели
