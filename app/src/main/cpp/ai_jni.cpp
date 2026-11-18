@@ -45,6 +45,11 @@ bool progress_allow(float /*progress*/, void * user_data) {
     return !flag->load(std::memory_order_relaxed);
 }
 
+long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 struct Engine {
     llama_model  * model = nullptr;
     llama_context * lctx = nullptr;
@@ -58,6 +63,18 @@ struct Engine {
     std::atomic<int> prog_phase{0};          // 0 нет | 1 обработка снимка | 2 чтение+генерация
     std::atomic<int> prog_a{0};
     std::atomic<int> prog_b{0};
+    // диагностика последнего прогона (мс и токены) — строкой под результатом,
+    // чтобы без adb видеть, куда уходит время: фото/кодировщик/предзаполнение/генерация
+    std::atomic<long long> st_total{0};
+    std::atomic<long long> st_load{0};   // чтение снимка + сжатие + токенизация
+    std::atomic<long long> st_enc{0};    // работа vision-кодировщика (по его графу)
+    std::atomic<long long> st_pre{0};    // предзаполнение промпта в LLM
+    std::atomic<long long> st_gen{0};    // генерация ответа
+    std::atomic<long long> st_itok{0};   // визуальных токенов в промпте
+    std::atomic<long long> st_ptok{0};   // всех токенов промпта
+    std::atomic<long long> st_gtok{0};   // сгенерировано токенов
+    std::atomic<long long> enc_t0_ms{-1}; // первое/последнее срабатывание колбэка графа кодировщика
+    std::atomic<long long> enc_t1_ms{-1};
 };
 
 // причина отказа загрузки движка — она вне Engine, т.к. движок не создан
@@ -79,6 +96,11 @@ bool mtmd_prog(float progress, void * user_data) {
 // поэтому узел всегда «нужен», а срываемся на ask=false сразу после его расчёта.
 bool mtmd_eval_cb(ggml_tensor * /*t*/, bool ask, void * user_data) {
     auto * e = static_cast<Engine *>(user_data);
+    // заодно отмечаем границы работы кодировщика: первое срабатывание — старт
+    // графа, каждое следующее — он ещё работает; последний узел закрывает окно
+    const long long tnow = now_ms();
+    if (e->enc_t0_ms.load(std::memory_order_relaxed) < 0) e->enc_t0_ms = tnow;
+    e->enc_t1_ms = tnow;
     if (ask) return true;
     return !e->cancel.load(std::memory_order_relaxed);
 }
@@ -252,6 +274,11 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
     e->prog_phase = 0;
     e->prog_a = 0;
     e->prog_b = 0;
+    for (auto * p : { &e->st_total, &e->st_load, &e->st_enc, &e->st_pre,
+                      &e->st_gen, &e->st_itok, &e->st_ptok, &e->st_gtok }) p->store(0);
+    e->enc_t0_ms = -1;
+    e->enc_t1_ms = -1;
+    const long long t_all0 = now_ms();
 
     std::string out;
     bool failed = false;
@@ -311,27 +338,40 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
             break;
         }
 
+        e->st_load = now_ms() - t_all0; // сколько ушло на чтение, сжатие и токенизацию
+
         // по чанкам, а не одним вызовом: можно отмечать прогресс по токенам
         llama_pos n_past = 0;
         const size_t nchunks = mtmd_input_chunks_size(chunks);
-        long long ptokens = 0;
-        for (size_t ci = 0; ci < nchunks; ci++)
-            ptokens += (long long) mtmd_input_chunk_get_n_tokens(mtmd_input_chunks_get(chunks, ci));
+        long long ptokens = 0, itokens = 0;
+        for (size_t ci = 0; ci < nchunks; ci++) {
+            const mtmd_input_chunk * ch = mtmd_input_chunks_get(chunks, ci);
+            const long long nt = (long long) mtmd_input_chunk_get_n_tokens(ch);
+            ptokens += nt;
+            if (mtmd_input_chunk_get_type(ch) != MTMD_INPUT_CHUNK_TYPE_TEXT) itokens += nt;
+        }
+        e->st_ptok = ptokens;
+        e->st_itok = itokens;
         e->prog_b = (int) (ptokens + nPredict);
         e->prog_a = 0;
         e->prog_phase = 2;
         // на снимке показываем отдельный этап: vision-кодировщик глотает минуту
         // без движения токенов, иначе прогресс «замирает» на первых числах
         long long done_tokens = 0;
+        long long pic_ms = 0, txt_ms = 0; // суммарно по чанкам: снимок (encode+prefill) и текст
         for (size_t ci = 0; ci < nchunks; ci++) {
             const mtmd_input_chunk * ch = mtmd_input_chunks_get(chunks, ci);
-            if (mtmd_input_chunk_get_type(ch) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            const bool is_text = mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_TEXT;
+            if (!is_text) {
                 e->prog_phase = 1;
                 e->prog_a = 0;
                 e->prog_b = 0;
             }
+            const long long c0 = now_ms();
             res = mtmd_helper_eval_chunk_single(e->mctx, e->lctx, ch, n_past, 0, 2048,
                                                 ci + 1 == nchunks, &n_past);
+            const long long cd = now_ms() - c0;
+            if (is_text) txt_ms += cd; else pic_ms += cd;
             if (res != 0) break;
             done_tokens += (long long) mtmd_input_chunk_get_n_tokens(ch);
             e->prog_a = (int) done_tokens;
@@ -339,6 +379,12 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
             e->prog_phase = 2;
         }
         mtmd_input_chunks_free(chunks);
+        // время самого кодировщика — по окну его графа (колбэк на каждом узле);
+        // остальное в чанках снимка — это предзаполнение визуальных токенов в LLM
+        const long long enc_ms = (e->enc_t0_ms >= 0 && e->enc_t1_ms > e->enc_t0_ms)
+                                 ? e->enc_t1_ms - e->enc_t0_ms : 0;
+        e->st_enc = enc_ms;
+        e->st_pre = (pic_ms > enc_ms ? pic_ms - enc_ms : 0) + txt_ms;
         if (res != 0) {
             LOGE("prompt eval failed (cancelled?) res=%d", res);
             e->last_error = "модель не смогла обработать запрос (код " + std::to_string(res) + ") — вероятно, не хватило ОЗУ";
@@ -354,10 +400,13 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.1f));
         llama_sampler_chain_add(smpl, llama_sampler_init_dist((uint32_t) std::time(nullptr)));
 
+        long long gcnt = 0;
+        const long long t_gen0 = now_ms();
         for (int i = 0; i < nPredict && !e->cancel; i++) {
             llama_token tok = llama_sampler_sample(smpl, e->lctx, -1);
             llama_sampler_accept(smpl, tok);
             if (llama_vocab_is_eog(e->vocab, tok)) break;
+            gcnt++;
 
             char piece[128];
             int n = llama_token_to_piece(e->vocab, tok, piece, sizeof(piece), 0, false);
@@ -379,7 +428,16 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         }
 
         llama_sampler_free(smpl);
+        e->st_gen = now_ms() - t_gen0;
+        e->st_gtok = gcnt;
     } while (false);
+
+    e->st_total = now_ms() - t_all0;
+    LOGI("замеры: всего=%lld чтение=%lld кодировщик=%lld предзаполнение=%lld генерация=%lld мс; "
+         "токены: снимок=%lld промпт=%lld ответ=%lld",
+         (long long) e->st_total.load(), (long long) e->st_load.load(), (long long) e->st_enc.load(),
+         (long long) e->st_pre.load(), (long long) e->st_gen.load(),
+         (long long) e->st_itok.load(), (long long) e->st_ptok.load(), (long long) e->st_gtok.load());
 
     if (e->cancel.load()) {
         e->last_error = "операция отменена";
@@ -407,6 +465,23 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeProgress(JNIEnv * /*env*/, jobject /*thi
     const jlong a = e->prog_a.load(std::memory_order_relaxed);
     const jlong b = e->prog_b.load(std::memory_order_relaxed);
     return (phase << 42) | (a << 21) | b;
+}
+
+// диагностика последнего прогона:
+// [всего, чтение, кодировщик, предзаполнение, генерация, мс] + [токены снимка,
+// промпта, ответа]; читается Kotlin после возврата nativeRecognize
+JNIEXPORT jlongArray JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeStats(JNIEnv * env, jobject /*thiz*/, jlong handle) {
+    auto * e = reinterpret_cast<Engine *>(handle);
+    if (!e) return nullptr;
+    const jlong v[8] = {
+        (jlong) e->st_total.load(), (jlong) e->st_load.load(), (jlong) e->st_enc.load(),
+        (jlong) e->st_pre.load(), (jlong) e->st_gen.load(),
+        (jlong) e->st_itok.load(), (jlong) e->st_ptok.load(), (jlong) e->st_gtok.load(),
+    };
+    jlongArray arr = env->NewLongArray(8);
+    if (arr) env->SetLongArrayRegion(arr, 0, 8, v);
+    return arr;
 }
 
 // человекочитаемая причина последнего сбоя распознавания (null если сбоя не было)

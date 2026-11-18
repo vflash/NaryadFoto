@@ -195,11 +195,20 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                                 aiText = text
                                 aiStage = "result"
                             } else if (graph.ai.lastError == "операция отменена") {
-                                aiStage = "idle" // отмена — не ошибка, диалог уже закрыт
+                                val st = graph.ai.lastStats
+                                if (st != null) {
+                                    // при отмене тоже показываем замеры: этап можно
+                                    // оборвать и всё равно получить раскладку по секундам
+                                    aiMsg = "Распознавание отменено.\n\n$st"
+                                    aiStage = "msg"
+                                } else {
+                                    aiStage = "idle" // отмена — не ошибка, диалог уже закрыт
+                                }
                             } else {
                                 aiStage = "msg"
                                 aiMsg = "Распознавание не получилось: " +
-                                    (graph.ai.lastError ?: "ошибка или отмена")
+                                    (graph.ai.lastError ?: "ошибка или отмена") +
+                                    (graph.ai.lastStats?.let { "\n\n$it" } ?: "")
                             }
                         }
                     }
@@ -326,11 +335,21 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             onDismissRequest = { aiStage = "idle" },
             title = { Text("Результат распознавания") },
             text = {
-                Text(
-                    aiText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                )
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        aiText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                    )
+                    // служебная строка замеров: куда ушли секунды и сколько токенов
+                    graph.ai.lastStats?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = {

@@ -234,6 +234,15 @@ class AiEngine(private val appContext: Context) {
     data class Progress(val phase: Int = 0, val a: Int = 0, val b: Int = 0)
     val progress = MutableStateFlow(Progress())
 
+    /**
+     * Диагностика последнего прогона: где именно уходят секунды этапа
+     * «Обрабатываем снимок» (чтение фото / vision-кодировщик / предзаполнение LLM)
+     * и скорость генерации. Показывается под результатом — чтобы мерить скорость
+     * без adb.
+     */
+    var lastStats: String? = null
+        private set
+
     private val busyFlag = AtomicBoolean(false)
     fun isBusy(): Boolean = busyFlag.get()
 
@@ -288,6 +297,7 @@ class AiEngine(private val appContext: Context) {
             return@withContext null
         }
         lastError = null
+        lastStats = null
         progress.value = Progress()
         // опрос хода распознавания из натива, пока идёт blocking-вызов
         val poll = launch {
@@ -312,6 +322,8 @@ class AiEngine(private val appContext: Context) {
             runCatching { poll.join() } // опросчик должен точно завершиться до выгрузки модели
             busyFlag.set(false)
         }
+        // замеры читаем и при отмене/ошибке: часто именно они и есть интересное
+        runCatching { nativeStats(handle) }.getOrNull()?.let { lastStats = formatStats(it) }
         if (bytes == null) {
             lastError = runCatching { nativeLastError(handle) }.getOrNull()?.takeIf { it.isNotEmpty() }
                 ?: "ошибка или отмена"
@@ -320,7 +332,19 @@ class AiEngine(private val appContext: Context) {
         String(bytes, Charsets.UTF_8).trim().ifEmpty { null }
     }
 
+    /** Компактная строка замеров: секунды по этапам, число токенов, скорость генерации. */
+    private fun formatStats(s: LongArray): String {
+        fun sec(ms: Long) = String.format(java.util.Locale.US, "%.1f", ms / 1000.0)
+        val rate = if (s[4] > 0 && s[7] > 0) (s[7] * 1000.0 / s[4]).toInt() else 0
+        val textTok = (s[6] - s[5]).coerceAtLeast(0)
+        return "замеры: всего ${sec(s[0])} с · фото и токенизация ${sec(s[1])} с · " +
+            "кодировщик снимка ${sec(s[2])} с · предзаполнение промпта ${sec(s[3])} с " +
+            "(${s[5]} визуальных + ${textTok} текстовых токенов) · " +
+            "ответ ${sec(s[4])} с (${s[7]} ток." + (if (rate > 0) ", $rate ток/с)" else ")")
+    }
+
     external fun nativeInit(modelPath: String, mmprojPath: String, nThreads: Int): Long
+    external fun nativeStats(handle: Long): LongArray?
     external fun nativeRecognize(handle: Long, imagePath: String, prompt: String, nPredict: Int, imageMaxTokens: Int): ByteArray?
     external fun nativeCancel(handle: Long)
     external fun nativeUnload(handle: Long)
