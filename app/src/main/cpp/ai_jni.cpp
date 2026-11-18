@@ -51,6 +51,12 @@ std::vector<std::string> g_engine_log;
 // обработчик сигналов дописывает туда же строку о самом вылете.
 char g_journal_path[512] = {0};
 
+// fd журнала держим открытым: запись одной строкой через write() не требует
+// памяти, а fopen+fputs требуют — в сборке 18 сообщение GGML_ASSERT не попало
+// на диск именно поэтому (куча к моменту вылета уже кончилась), хотя обработчик
+// сигналов с его сырым write() строку о вылете записать успел
+int g_journal_fd = -1;
+
 // маленькое целое в шестнадцатеричную строку без malloc/printf — безопасно из обработчика
 int fmt_hex(unsigned long long v, char * buf) {
     static const char xd[] = "0123456789abcdef";
@@ -68,24 +74,77 @@ int fmt_hex(unsigned long long v, char * buf) {
 void dump_map_lines(int fd, const char * needle) {
     int mf = open("/proc/self/maps", O_RDONLY);
     if (mf < 0) return;
-    static char maps[128 * 1024];  // статик — не давим стек обработчика
-    long n = 0, r;
-    while (n < (long) sizeof(maps) && (r = read(mf, maps + n, sizeof(maps) - n)) > 0) n += r;
-    close(mf);
+    // читаем кусками с переносом последней незавершённой строки: весь файл
+    // у процесса с большой библиотекой больше 128 КБ — в сборках 15–18 из-за обрыва
+    // на 128 КБ «карта памяти движка» выходила пустой (наши сегменты лежат
+    // дальше этого предела), а базовый адрес liбы нужен, чтобы по PC/LR
+    // восстановить на десктопе строку кода через addr2line
+    static char maps[64 * 1024];  // статик — не давим стек обработчика
     int nl = 0; while (needle[nl]) ++nl;
-    long i = 0;
-    while (i < n) {
-        long j = i; while (j < n && maps[j] != '\n') ++j;
-        long len = j - i;
-        bool hit = false;
-        for (long k = 0; !hit && k + nl <= len; ++k) {
-            bool eq = true;
-            for (int q = 0; q < nl; ++q) { if (maps[i + k + q] != needle[q]) { eq = false; break; } }
-            hit = eq;
+    long carry = 0;
+    for (;;) {
+        long got = carry;
+        bool eof = false;
+        while (got < (long) sizeof(maps)) {
+            long r = read(mf, maps + got, sizeof(maps) - got);
+            if (r <= 0) { eof = true; break; }
+            got += r;
         }
-        if (hit) { (void)!write(fd, maps + i, len); (void)!write(fd, "\n", 1); }
-        i = j + 1;
+        long end = got;
+        if (!eof) { while (end > 0 && maps[end - 1] != '\n') --end; }
+        long i = 0;
+        while (i < end) {
+            long j = i; while (j < end && maps[j] != '\n') ++j;
+            long len = j - i;
+            bool hit = false;
+            for (long k = 0; !hit && k + nl <= len; ++k) {
+                bool eq = true;
+                for (int q = 0; q < nl; ++q) { if (maps[i + k + q] != needle[q]) { eq = false; break; } }
+                hit = eq;
+            }
+            if (hit) { (void)!write(fd, maps + i, len); (void)!write(fd, "\n", 1); }
+            i = j + 1;
+        }
+        carry = got - end;
+        if (carry) memmove(maps, maps + end, carry);
+        if (eof) break;
     }
+    close(mf);
+}
+
+// замеры памяти прямо из /proc в журнал: MemAvailable (сколько ядру осталось
+// дать этому процессу), VmRSS/VmHWM (сколько процесс уже трогает). только
+// open/read/write и статические буферы — безопасно и при исчерпанной куче,
+// и из обработчика сигнала
+void journal_mem_fd(int fd, const char * label) {
+    if (fd < 0) return;
+    static char buf[8 * 1024];
+    static const char * what[] = { "MemAvailable:", "MemTotal:", "VmRSS:", "VmHWM:" };
+    static const char * file_of[] = { "/proc/meminfo", "/proc/meminfo", "/proc/self/status", "/proc/self/status" };
+    (void)!write(fd, label, strlen(label));
+    for (int w = 0; w < 4; ++w) {
+        int f = open(file_of[w], O_RDONLY);
+        if (f < 0) continue;
+        long n = read(f, buf, sizeof(buf) - 1);
+        close(f);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        const char * p = strstr(buf, what[w]);
+        if (!p) continue;
+        p += strlen(what[w]);
+        while (*p == ' ' || *p == '\t') ++p;
+        const char * q = p;
+        while (*q >= '0' && *q <= '9') ++q;
+        if (q == p) continue;
+        static const char sp[] = " ";
+        (void)!write(fd, sp, 1);
+        (void)!write(fd, what[w], strlen(what[w]) - 1);  // без двоеточия
+        (void)!write(fd, sp, 1);
+        while (p < q) { (void)!write(fd, p, 1); ++p; }
+        static const char kb[] = "kB;";
+        (void)!write(fd, kb, 3);
+    }
+    (void)!write(fd, "\n", 1);
 }
 
 void crash_handler(int sig, siginfo_t * info, void * uc_v) {
@@ -112,6 +171,9 @@ void crash_handler(int sig, siginfo_t * info, void * uc_v) {
                 static const char lre[] = "кто вызвал стоп (LR) ";
                 (void)!write(fd, lre, sizeof(lre) - 1);
                 (void)!write(fd, hex, fmt_hex(uc->uc_mcontext.regs[30], hex));
+                // сколько памяти было у телефона и у процесса в момент вылета —
+                // отличить «уперлись в RAM» от «сломалась логика движка»
+                journal_mem_fd(fd, "память в момент вылета:");
                 // базовый адрес нашей либы в памяти телефона — по нему вычтем смещение
                 static const char mape[] = "карта памяти движка:\n";
                 (void)!write(fd, mape, sizeof(mape) - 1);
@@ -130,15 +192,31 @@ void crash_handler(int sig, siginfo_t * info, void * uc_v) {
     raise(sig);
 }
 
-void note_log(const std::string & s) {
-    {
-        std::lock_guard<std::mutex> lk(g_log_mtx);
-        if (g_engine_log.size() >= 500) {
-            g_engine_log.erase(g_engine_log.begin(), g_engine_log.begin() + 100);
-        }
-        g_engine_log.push_back(s);
+// кольцевой буфер для интерфейса; при исчерпанной памяти может и не состояться —
+// поэтому вызывающим критичных мест он не нужен, главное — диск
+void ring_add(const std::string & s) {
+    std::lock_guard<std::mutex> lk(g_log_mtx);
+    if (g_engine_log.size() >= 500) {
+        g_engine_log.erase(g_engine_log.begin(), g_engine_log.begin() + 100);
     }
-    if (g_journal_path[0]) {  // и на диск — эта копия переживает любой вылет процесса
+    g_engine_log.push_back(s);
+}
+
+// строка в журнал без единого выделения памяти — для мест, где память уже на исходе
+void journal_raw(const char * p1, size_t n1, const char * p2 = nullptr, size_t n2 = 0) {
+    if (g_journal_fd >= 0) {
+        (void)!write(g_journal_fd, p1, n1);
+        if (p2) (void)!write(g_journal_fd, p2, n2);
+        (void)!write(g_journal_fd, "\n", 1);
+    }
+}
+
+void note_log(const std::string & s) {
+    try { ring_add(s); } catch (...) {}
+    if (g_journal_fd >= 0) {  // и на диск — write() в открытый fd не требует памяти
+        (void)!write(g_journal_fd, s.c_str(), s.size());
+        (void)!write(g_journal_fd, "\n", 1);
+    } else if (g_journal_path[0]) {  // запасной путь до открытия fd
         FILE * f = fopen(g_journal_path, "a");
         if (f) { fputs(s.c_str(), f); fputc('\n', f); fclose(f); }
     }
@@ -442,6 +520,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     // оставался слепым при отказе распознавания
     llama_log_set(log_to_logcat, nullptr);
     note_log("движок: загрузка модели в память — старт");
+    journal_mem_fd(g_journal_fd, "движок: память перед загрузкой весов:");
 
     const std::string model = jstring_to_utf8(env, modelPath);
     const std::string mmproj = jstring_to_utf8(env, mmprojPath);
@@ -464,6 +543,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     }
     // фазовые метки: при тихом вылете хвост журнала точно скажет, на каком шаге встал процесс
     note_log("движок: веса модели в памяти — строим контекст llama");
+    journal_mem_fd(g_journal_fd, "движок: память после весов, до контекста:");
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = 4096;
@@ -831,6 +911,9 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeSetPaths(JNIEnv * env, jobject /*thiz*/,
     env->ReleaseStringUTFChars(dir, d);
     static std::once_flag once;
     std::call_once(once, [] {
+        if (g_journal_fd < 0 && g_journal_path[0]) {
+            g_journal_fd = open(g_journal_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        }
         static stack_t ss;
         static char altstack[64 * 1024];
         memset(&ss, 0, sizeof(ss));
@@ -847,18 +930,32 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeSetPaths(JNIEnv * env, jobject /*thiz*/,
         // проверка ggml_assert падает в abort(), а её текст пишет только в stderr —
         // на телефоне он никуда не доходит, и вылет выглядит «немаем»: сигнал 6 без
         // единой строки. Ставим свой колбэк ggml: перед abort() сообщение (файл,
-        // строка, текст проверки) попадёт в журнал — вылет станет названным
+        // строка, текст проверки) попадёт в журнал — вылет станет названным.
+        // пишем сырым write() в открытый fd и сразу добавляем замер памяти:
+        // сборка 18 потеряла строку сбоя на диске именно из-за fopen/fputs, которым
+        // к моменту вылета уже не хватило кучи (строка самого вылета при этом дошла —
+        // обработчик сигналов пишет без памяти)
         ggml_set_abort_callback([](const char * msg) {
-            note_log(std::string("СБОЙ ПРОВЕРКИ ДВИЖКА: ") + msg);
+            static const char pre[] = "СБОЙ ПРОВЕРКИ ДВИЖКА: ";
+            journal_raw(pre, sizeof(pre) - 1, msg, strlen(msg));
+            journal_mem_fd(g_journal_fd, "память в момент сбоя проверки:");
+            try { ring_add(std::string(pre) + msg); } catch (...) {}
         });
         // необработанное C++ исключение = terminate() -> abort(): без этой строки
         // такой вылет тоже молчал бы (исключения llama.cpp обычно перехватывает
         // сам, но сбойные места вне её ловушек теперь тоже видны в журнале)
         std::set_terminate([] {
-            note_log("СБОЙ C++: необработанное исключение");
+            static const char t[] = "СБОЙ C++: необработанное исключение";
+            journal_raw(t, sizeof(t) - 1);
             if (auto ep = std::current_exception()) {
                 try { std::rethrow_exception(ep); }
-                catch (const std::exception & ex) { note_log(std::string("СБОЙ C++ what(): ") + ex.what()); }
+                catch (const std::exception & ex) {
+                    static const char w[] = "СБОЙ C++ what(): ";
+                    const char * m = ex.what();
+                    journal_raw(w, sizeof(w) - 1, m, strlen(m));
+                    journal_mem_fd(g_journal_fd, "память в момент сбоя C++:");
+                    try { ring_add(std::string(w) + m); } catch (...) {}
+                }
                 catch (...) {}
             }
             abort();
