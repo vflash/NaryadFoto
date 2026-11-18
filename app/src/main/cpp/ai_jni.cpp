@@ -53,6 +53,10 @@ std::string engine_log_text() {
 }
 
 void log_to_logcat(ggml_log_level level, const char * text, void * /*user_data*/) {
+    // DEBUG-сообщения llama.cpp (устройство графа на каждый микропакет — сотни строк)
+    // забивают и кольцевой журнал на 500 строк, и logcat — полезное не прочитать;
+    // в журнал и logcat пишем только INFO/WARN/ERROR и продолжения (CONT)
+    if (level == GGML_LOG_LEVEL_DEBUG) return;
     int prio = ANDROID_LOG_INFO;
     if (level == GGML_LOG_LEVEL_ERROR) prio = ANDROID_LOG_ERROR;
     else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
