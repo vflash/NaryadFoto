@@ -26,11 +26,13 @@ set(GGML_NATIVE         OFF CACHE BOOL "" FORCE)
 # +fp16 добавлен вручную: 8+ Gen 1 умеет полное fp16, без флага ggml считает
 # fp16-помощники (квантование активаций в кодировщике) медленными путями.
 set(GGML_CPU_ARM_ARCH   "armv8.2-a+dotprod+i8mm+fp16" CACHE STRING "" FORCE)
-# KleidiAI (ARM): tiled-ядра матричных умножений. Эксперимент 2026-11-18:
-# с включённым KleidiAI vision-кодировщик на телефоне съел 279 с из 328 с
-# замера (на ПК без KleidiAI тот же снимок кодируется 1.6 с). Пробуем без
-# него; если замеры станут нормой — оставляем выключенным.
-set(GGML_CPU_KLEIDIAI   OFF CACHE BOOL "" FORCE)
+# KleidiAI (ARM): целочисленные ядра матричных умножений, переупаковка весов
+# делается один раз при загрузке модели (kleidiai.cpp, set_tensor). Эксперименты
+# 2026-11-18: без приковки ядер KleidiAI дал 279 с кодировщика, без KleidiAI
+# и с плохой приковкой — 946 с, без KleidiAI и с правильной приковкой — 63 с.
+# Смысл вернуть: эти ядра заточены именно под большие ARM-ядра, с приковкой
+# они должны быть быстрее обычных NEON-умножений ggml.
+set(GGML_CPU_KLEIDIAI   ON  CACHE BOOL "" FORCE)
 
 add_subdirectory(${LLAMA_ROOT} ${CMAKE_CURRENT_BINARY_DIR}/llama.cpp EXCLUDE_FROM_ALL)
 
