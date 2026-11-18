@@ -4,10 +4,15 @@
 #include <jni.h>
 #include <android/log.h>
 
+#include <dlfcn.h>
+#include <sched.h>
+
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <thread>
 #include <string>
@@ -167,6 +172,57 @@ std::string jstring_to_utf8(JNIEnv * env, jstring s) {
     return out;
 }
 
+// === приковка расчётных нитей к большим ядрам ==================================
+// Android сам раскидывает нити по ядрам, и нити движка попадают на экономичные
+// ядра (A510 в 8+ Gen 1), которые в разы медленнее больших. Приковуем текущую
+// нить к большим ядрам: нити, созданные ggml, наследуют маскировку от создавшей
+// их нити. sched_setaffinity появляется в bionic только с API 28, а у нас
+// minSdk 26 — берём функцию через dlsym; если её нет или ядро отказало —
+// просто ничего не меняем.
+bool pin_to_big_cores(int want) {
+    auto set_aff = reinterpret_cast<int (*)(int, size_t, const cpu_set_t *)>(
+        dlsym(RTLD_DEFAULT, "sched_setaffinity"));
+    if (!set_aff) return false;
+
+    long freq[32] = {0};
+    int ncpu = 0;
+    for (int i = 0; i < 32; i++) {
+        char path[128];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+        FILE * f = fopen(path, "r");
+        if (!f) break;
+        long v = 0;
+        if (fscanf(f, "%ld", &v) != 1) v = 0;
+        fclose(f);
+        freq[ncpu++] = v;
+    }
+    long top = 0;
+    for (int i = 0; i < ncpu; i++) if (freq[i] > top) top = freq[i];
+    if (top == 0) return false;
+
+    // «большие» ядра — те, у которых максимальная частота не ниже 80% лучшей:
+    // в 8+ Gen 1 так остаются X2 и три A710 — ровно столько нитей у движка.
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int chosen = 0;
+    for (int i = 0; i < ncpu && chosen < want; i++) {
+        if (freq[i] * 5 >= top * 4) {
+            CPU_SET(i, &set);
+            chosen++;
+        }
+    }
+    if (chosen == 0) return false;
+    if (set_aff(0, sizeof(set), &set) != 0) {
+        LOGE("приковка нитей: ядро отказало (errno %d)", errno);
+        return false;
+    }
+    LOGI("приковали расчётные нити к %d большим ядрам", chosen);
+    return true;
+}
+
+int g_want_threads = 4; // задаётся в nativeInit, повторяет в nativeRecognize
+
 } // namespace
 
 extern "C" {
@@ -174,6 +230,10 @@ extern "C" {
 JNIEXPORT jlong JNICALL
 Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
         JNIEnv * env, jobject /*thiz*/, jstring modelPath, jstring mmprojPath, jint nThreads) {
+
+    // приковуемся до создания пулов нитей ggml — они унаследуют маскировку
+    g_want_threads = (int) nThreads;
+    pin_to_big_cores(g_want_threads);
 
     ggml_backend_load_all();
     mtmd_helper_log_set(log_to_logcat, nullptr);
@@ -279,6 +339,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
     e->enc_t0_ms = -1;
     e->enc_t1_ms = -1;
     const long long t_all0 = now_ms();
+
+    // эта нить тоже участвует в расчётах (главная в пуле ggml) — приковуем и её:
+    // корутина Kotlin могла попасть на другой поток пула с обычной маскировкой
+    pin_to_big_cores(g_want_threads);
 
     std::string out;
     bool failed = false;

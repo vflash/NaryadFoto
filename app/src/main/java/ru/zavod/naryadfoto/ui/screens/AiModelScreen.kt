@@ -65,6 +65,18 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
 
     val coreOk = ai.coreOk()
 
+    // версия сборки: по ней видно, какой именно APK сейчас на телефоне
+    val appVer = remember {
+        try {
+            val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+            @Suppress("DEPRECATION")
+            val vc = pi.versionCode
+            "${pi.versionName} (сборка $vc)"
+        } catch (_: Exception) {
+            "?"
+        }
+    }
+
     // уведомления о скачивании на Android 13+ надо явно разрешить
     val askNotif = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(Unit) {
@@ -221,6 +233,11 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
                     )
                     Text(
                         "ОЗУ телефона: ${ai.totalRamMb()} МБ — модели нужно около 2 ГБ свободной",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "Версия приложения: $appVer — у каждой новой ссылки на APK номер сборки больше",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
