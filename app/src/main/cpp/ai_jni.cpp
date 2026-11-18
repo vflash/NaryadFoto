@@ -5,6 +5,7 @@
 #include <android/log.h>
 
 #include <dlfcn.h>
+#include <link.h>  // dl_iterate_phdr — базовые адреса либ для разбора вылета
 #include <sched.h>
 
 #include <fcntl.h>
@@ -68,12 +69,84 @@ int fmt_hex(unsigned long long v, char * buf) {
     return n;
 }
 
+// сборка 19 показала: вылет 15/18/19 — не OOM (MemAvailable был 2,3 ГБ) и не assert
+// движка (когда срабатывает GGML_ASSERT, наш колбэк пишет строку «СБОЙ ПРОВЕРКИ»
+// сырым write() — в 19 её не было). PC и LR при этом в одном модуле и в 48 байтах
+// друг от друга — значит abort() позвала системная libc изнутри себя: проверка
+// стека (stack protector), форт-проверка memcpy или испорченная куча (Scudo).
+// Чтобы назвать место, в журнал пируем стек «библиотека+0xсмещение» — на десктопе
+// по нему восстановим исходную строку через addr2line по нашей же отладочной .so
+struct lib_base {
+    char name[48];
+    unsigned long long base;  // куда загрузчик отобразил библиотеку
+    unsigned long long size;  // сколько адресов занимает
+};
+lib_base g_libs[8];
+int g_nlibs = 0;
+size_t (*g_unw_backtrace)(void ** , size_t) = nullptr;  // раскрутка стека из bionic (Android 13+)
+
+int record_lib_cb(struct dl_phdr_info * info, size_t /*size*/, void * /*data*/) {
+    const char * name = info->dlpi_name;
+    if (!name || !name[0]) return 0;
+    const char * bn = strrchr(name, '/');
+    bn = bn ? bn + 1 : name;
+    if (strcmp(bn, "libnaryadai.so") != 0 && strcmp(bn, "libc.so") != 0 &&
+        strcmp(bn, "libart.so") != 0) return 0;
+    if (g_nlibs >= (int) (sizeof(g_libs) / sizeof(g_libs[0]))) return 0;
+    lib_base & lb = g_libs[g_nlibs++];
+    strncpy(lb.name, bn, sizeof(lb.name) - 1);
+    lb.name[sizeof(lb.name) - 1] = 0;
+    lb.base = (unsigned long long) info->dlpi_addr;
+    unsigned long long top = 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_LOAD) {
+            unsigned long long e = (unsigned long long) info->dlpi_phdr[i].p_vaddr +
+                                   info->dlpi_phdr[i].p_memsz;
+            if (e > top) top = e;
+        }
+    }
+    lb.size = top;
+    return 0;
+}
+
+void record_lib_bases() {
+    // вызываем при старте (не в обработчике сигнала): dl_iterate_phdr берёт блокировку
+    // загрузчика, а в момент вылета она может принадлежать упавшему потоку — тогда
+    // обработчик сигнала встал бы мёртвым замком
+    dl_iterate_phdr(record_lib_cb, nullptr);
+    g_unw_backtrace = (size_t (*) (void **, size_t)) dlsym(RTLD_DEFAULT, "unw_backtrace");
+}
+
+// адрес в журнал: сырой шестнадцатеричный плюс, если попадает в записанную либу,
+// расшифровка «имя+0xсмещение» — ровно то, что подаём addr2line на десктопе
+void journal_addr_fd(int fd, const char * label, unsigned long long addr) {
+    if (label[0]) (void)!write(fd, label, strlen(label));
+    char hex[24];
+    (void)!write(fd, hex, fmt_hex(addr, hex));
+    for (int i = 0; i < g_nlibs; ++i) {
+        if (addr >= g_libs[i].base && addr - g_libs[i].base < g_libs[i].size) {
+            static const char eq[] = "   = ";
+            (void)!write(fd, eq, sizeof(eq) - 1);
+            (void)!write(fd, g_libs[i].name, strlen(g_libs[i].name));
+            static const char pl[] = "+0x";
+            (void)!write(fd, pl, sizeof(pl) - 1);
+            (void)!write(fd, hex, fmt_hex(addr - g_libs[i].base, hex) - 1);  // без перевода строки
+            (void)!write(fd, "\n", 1);
+            break;
+        }
+    }
+}
+
 // карты памяти процесса, строки с подстрокой (например «libnaryadai»): зная базовый
 // адрес либы, на десктопе по PC/LR восстановим исходную строку через addr2line.
 // только read/write — безопасно из обработчика сигнала
 void dump_map_lines(int fd, const char * needle) {
     int mf = open("/proc/self/maps", O_RDONLY);
-    if (mf < 0) return;
+    if (mf < 0) {  // сборка 19: карта вышла пустой — надо знать, почему: открываемся ли вообще
+        static const char bad[] = "(maps открыть не удалось)\n";
+        (void)!write(fd, bad, sizeof(bad) - 1);
+        return;
+    }
     // читаем кусками с переносом последней незавершённой строки: весь файл
     // у процесса с большой библиотекой больше 128 КБ — в сборках 15–18 из-за обрыва
     // на 128 КБ «карта памяти движка» выходила пустой (наши сегменты лежат
@@ -81,6 +154,7 @@ void dump_map_lines(int fd, const char * needle) {
     // восстановить на десктопе строку кода через addr2line
     static char maps[64 * 1024];  // статик — не давим стек обработчика
     int nl = 0; while (needle[nl]) ++nl;
+    int hits = 0;
     long carry = 0;
     for (;;) {
         long got = carry;
@@ -102,12 +176,16 @@ void dump_map_lines(int fd, const char * needle) {
                 for (int q = 0; q < nl; ++q) { if (maps[i + k + q] != needle[q]) { eq = false; break; } }
                 hit = eq;
             }
-            if (hit) { (void)!write(fd, maps + i, len); (void)!write(fd, "\n", 1); }
+            if (hit) { (void)!write(fd, maps + i, len); (void)!write(fd, "\n", 1); ++hits; }
             i = j + 1;
         }
         carry = got - end;
         if (carry) memmove(maps, maps + end, carry);
         if (eof) break;
+    }
+    if (!hits) {  // и это диагностика: файл прочитан, но нашей либы в нём нет
+        static const char none[] = "(строк карты с таким именем нет)\n";
+        (void)!write(fd, none, sizeof(none) - 1);
     }
     close(mf);
 }
@@ -165,12 +243,30 @@ void crash_handler(int sig, siginfo_t * info, void * uc_v) {
             // вылета дают PC (где процесс встал) и LR (кто вызвал abort — строка assert'а)
             if (uc_v) {
                 auto * uc = static_cast<ucontext_t *>(uc_v);
-                static const char pcre[] = "точка остановки PC ";
-                (void)!write(fd, pcre, sizeof(pcre) - 1);
-                (void)!write(fd, hex, fmt_hex(uc->uc_mcontext.pc, hex));
-                static const char lre[] = "кто вызвал стоп (LR) ";
-                (void)!write(fd, lre, sizeof(lre) - 1);
-                (void)!write(fd, hex, fmt_hex(uc->uc_mcontext.regs[30], hex));
+                journal_addr_fd(fd, "точка остановки PC ", uc->uc_mcontext.pc);
+                journal_addr_fd(fd, "кто вызвал стоп (LR) ", uc->uc_mcontext.regs[30]);
+                // весь стек вылета: unw_backtrace асинхронно-небезопасна, но процесс уже
+                // умирает, а .eh_frame-раскрутка в bionic блокировок не берёт — риск
+                // умеренный, выгода (названное место вылета) решающая
+                static const char ste[] = "стопки в момент вылета:\n";
+                (void)!write(fd, ste, sizeof(ste) - 1);
+                if (g_unw_backtrace) {
+                    static void * frames[24];
+                    size_t nf = g_unw_backtrace(frames, 24);
+                    for (size_t i = 0; i < nf; ++i) {
+                        char lab[16]; int ln = 0;
+                        const char * p = "стопка ";
+                        while (*p) lab[ln++] = *p++;
+                        if (i >= 10) lab[ln++] = char('0' + i / 10);
+                        lab[ln++] = char('0' + i % 10);
+                        lab[ln++] = ':'; lab[ln++] = ' ';
+                        (void)!write(fd, lab, ln);
+                        journal_addr_fd(fd, "", (unsigned long long) frames[i]);
+                    }
+                } else {
+                    static const char na[] = "(раскрутчика стека в этой Android нет)\n";
+                    (void)!write(fd, na, sizeof(na) - 1);
+                }
                 // сколько памяти было у телефона и у процесса в момент вылета —
                 // отличить «уперлись в RAM» от «сломалась логика движка»
                 journal_mem_fd(fd, "память в момент вылета:");
@@ -914,6 +1010,9 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeSetPaths(JNIEnv * env, jobject /*thiz*/,
         if (g_journal_fd < 0 && g_journal_path[0]) {
             g_journal_fd = open(g_journal_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
         }
+        // базовые адреса либ ловим сразу при старте — в обработчике сигнала
+        // dl_iterate_phdr небезопасен (см. комментарий у record_lib_bases)
+        record_lib_bases();
         static stack_t ss;
         static char altstack[64 * 1024];
         memset(&ss, 0, sizeof(ss));
