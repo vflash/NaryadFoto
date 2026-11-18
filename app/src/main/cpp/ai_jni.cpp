@@ -279,6 +279,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     // kleidiai печатает выбор ускоряющих ядер через собственный ggml-логгер —
     // без него эти строки не попадут ни в logcat, ни в журнал для копирования
     ggml_log_set(log_to_logcat, nullptr);
+    // сообщения самой llama.cpp (почему не удалось вписать пачку токенов в память и т.п.)
+    // идут через отдельный логгер движка — без него они пропадали в stderr и журнал
+    // оставался слепым при отказе распознавания
+    llama_log_set(log_to_logcat, nullptr);
     note_log("движок: загрузка модели в память — старт");
 
     const std::string model = jstring_to_utf8(env, modelPath);
@@ -304,7 +308,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = 4096;
     cparams.n_batch = 2048;
-    cparams.n_ubatch = 128; // чаще проверяем отмену внутри долгого чтения фото
+    // микропакет равен визуальному лимиту токенов: полоса фото (до 512 токенов) должна
+    // целиком влезать в один микропакет — гибридная память модели (свёртка+внимание)
+    // не умеет делить пакет пополам и при 128 отказывалась вписывать 175 токенов фото
+    cparams.n_ubatch = 512;
     cparams.n_seq_max = 1;
     cparams.n_threads = nThreads;
     cparams.n_threads_batch = nThreads;
@@ -319,6 +326,11 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
         delete e;
         return 0;
     }
+    char cpnote[160];
+    snprintf(cpnote, sizeof(cpnote),
+             "движок: контекст n_ctx=%d n_batch=%d n_ubatch=%d нитей=%d",
+             (int) cparams.n_ctx, (int) cparams.n_batch, (int) cparams.n_ubatch, (int) nThreads);
+    note_log(cpnote);
     e->vocab = llama_model_get_vocab(e->model);
 
     mtmd_context_params mtp = mtmd_context_params_default();
