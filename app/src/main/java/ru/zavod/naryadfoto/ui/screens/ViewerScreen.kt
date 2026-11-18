@@ -19,6 +19,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -28,6 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,6 +50,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
@@ -56,6 +60,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import ru.zavod.naryadfoto.AiEngine
 import ru.zavod.naryadfoto.AppGraph
+import ru.zavod.naryadfoto.data.AiPrompt
 import ru.zavod.naryadfoto.data.Photo
 import ru.zavod.naryadfoto.data.PhotoKind
 import ru.zavod.naryadfoto.ui.formatDateTime
@@ -72,6 +77,8 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
     var aiMsg by remember { mutableStateOf<String?>(null) }
     var aiPhoto by remember { mutableStateOf<Photo?>(null) }
     var aiCancelling by remember { mutableStateOf(false) }
+    // фото, для которого открыт диалог запроса к ИИ (поле, готовые, история)
+    var aiPromptPhoto by remember { mutableStateOf<Photo?>(null) }
     val aiProg by graph.ai.progress.collectAsState()
     // честный секундомер этапа: по нему видно, «замерло» или просто медленно
     var aiSeconds by remember { mutableIntStateOf(0) }
@@ -113,6 +120,56 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
     val pagerState = rememberPagerState(initialPage = anchor) { photos.size }
     // страница с включённым зумом — по ней листание рулона отключено
     var zoomedPage by remember { mutableIntStateOf(-1) }
+
+    // запуск распознавания с запросом, выбранным в диалоге (пустой — дефолт по виду фото)
+    fun startRecognize(p: Photo, promptChosen: String) {
+        val isResult = p.kind == PhotoKind.RESULT
+        val defaultPrompt = if (isResult) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
+        val prompt = promptChosen.trim().ifBlank { defaultPrompt }
+        scope.launch {
+            // засчитаем запрос: свой текст уходит в историю, уже учтённый — счётчик
+            val known = graph.dao.findPrompt(p.kind, prompt)
+            if (known != null) {
+                graph.dao.updatePrompt(
+                    known.copy(useCount = known.useCount + 1, lastUsedAt = System.currentTimeMillis()),
+                )
+            } else if (prompt != defaultPrompt) {
+                graph.dao.insertPrompt(AiPrompt(kind = p.kind, text = prompt))
+            }
+            aiCancelling = false
+            aiStage = "load"
+            if (!graph.ai.load()) {
+                aiStage = "msg"
+                aiMsg = "Не удалось загрузить модель в память телефона: " +
+                    (graph.ai.initError ?: "не хватило ОЗУ")
+            } else {
+                aiStage = "run"
+                // тип фото задаёт лимит визуальных токенов: прибору крупные цифры
+                // важнее деталей кадра, листу — общий смысл
+                val maxTokens = if (isResult) AiEngine.IMAGE_TOKENS_RESULT else AiEngine.IMAGE_TOKENS_SHEET
+                val text = graph.ai.recognize(graph.repo.fileOf(p), prompt, maxTokens)
+                if (text != null) {
+                    aiText = text
+                    aiStage = "result"
+                } else if (graph.ai.lastError == "операция отменена") {
+                    val st = graph.ai.lastStats
+                    if (st != null) {
+                        // при отмене тоже показываем замеры: этап можно
+                        // оборвать и всё равно получить раскладку по секундам
+                        aiMsg = "Распознавание отменено.\n\n$st"
+                        aiStage = "msg"
+                    } else {
+                        aiStage = "idle" // отмена — не ошибка, диалог уже закрыт
+                    }
+                } else {
+                    aiStage = "msg"
+                    aiMsg = "Распознавание не получилось: " +
+                        (graph.ai.lastError ?: "ошибка или отмена") +
+                        (graph.ai.lastStats?.let { "\n\n$it" } ?: "")
+                }
+            }
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(
@@ -176,42 +233,8 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                         "заданий) и нажми «Скачать модель и mmproj» — приложение скачает оба файла само."
                     aiStage = "msg"
                 } else {
-                    scope.launch {
-                        aiCancelling = false
-                        aiStage = "load"
-                        if (!graph.ai.load()) {
-                            aiStage = "msg"
-                            aiMsg = "Не удалось загрузить модель в память телефона: " +
-                                (graph.ai.initError ?: "не хватило ОЗУ")
-                        } else {
-                            aiStage = "run"
-                            // тип фото выбирает и промпт, и лимит визуальных токенов:
-                            // прибору крупные цифры важнее деталей кадра, листу — общий смысл
-                            val isResult = p.kind == PhotoKind.RESULT
-                            val prompt = if (isResult) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
-                            val maxTokens = if (isResult) AiEngine.IMAGE_TOKENS_RESULT else AiEngine.IMAGE_TOKENS_SHEET
-                            val text = graph.ai.recognize(graph.repo.fileOf(p), prompt, maxTokens)
-                            if (text != null) {
-                                aiText = text
-                                aiStage = "result"
-                            } else if (graph.ai.lastError == "операция отменена") {
-                                val st = graph.ai.lastStats
-                                if (st != null) {
-                                    // при отмене тоже показываем замеры: этап можно
-                                    // оборвать и всё равно получить раскладку по секундам
-                                    aiMsg = "Распознавание отменено.\n\n$st"
-                                    aiStage = "msg"
-                                } else {
-                                    aiStage = "idle" // отмена — не ошибка, диалог уже закрыт
-                                }
-                            } else {
-                                aiStage = "msg"
-                                aiMsg = "Распознавание не получилось: " +
-                                    (graph.ai.lastError ?: "ошибка или отмена") +
-                                    (graph.ai.lastStats?.let { "\n\n$it" } ?: "")
-                            }
-                        }
-                    }
+                    // сначала показываем диалог запроса (поле, готовые, история), потом старт
+                    aiPromptPhoto = p
                 }
             }) {
                 Icon(Icons.Filled.AutoAwesome, contentDescription = "Распознать ИИ", tint = Color.White)
@@ -237,6 +260,18 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             onSave = { text ->
                 editPhoto = null
                 scope.launch { graph.dao.updatePhoto(p.copy(label = text.ifBlank { null })) }
+            },
+        )
+    }
+
+    aiPromptPhoto?.let { p ->
+        AiPromptDialog(
+            graph = graph,
+            photo = p,
+            onDismiss = { aiPromptPhoto = null },
+            onStart = { chosen ->
+                aiPromptPhoto = null
+                startRecognize(p, chosen)
             },
         )
     }
@@ -369,6 +404,128 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             text = { Text(aiMsg!!) },
             confirmButton = { TextButton(onClick = { aiStage = "idle" }) { Text("Понятно") } },
         )
+    }
+}
+
+/**
+ * Диалог запроса к ИИ перед распознаванием: редактируемое поле, готовые
+ * запросы (встроенные и сохранённые пользователем) и история использованных.
+ * Подстановка по тапу, строки пользователя удаляются крестиком.
+ */
+@Composable
+private fun AiPromptDialog(
+    graph: AppGraph,
+    photo: Photo,
+    onDismiss: () -> Unit,
+    onStart: (String) -> Unit,
+) {
+    val isResult = photo.kind == PhotoKind.RESULT
+    val defaultPrompt = if (isResult) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
+    val builtin = if (isResult) AiEngine.RESULT_PRESETS else AiEngine.SHEET_PRESETS
+    var text by remember(photo.id) { mutableStateOf(defaultPrompt) }
+    var savedList by remember(photo.id) { mutableStateOf(emptyList<AiPrompt>()) }
+    var historyList by remember(photo.id) { mutableStateOf(emptyList<AiPrompt>()) }
+    var refresh by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(photo.id, refresh) {
+        val recent = graph.dao.recentPrompts(photo.kind)
+        // предзаполнение: последним использованным запросом этого вида
+        if (text == defaultPrompt && recent.isNotEmpty()) text = recent.first().text
+        savedList = graph.dao.savedPrompts(photo.kind)
+        historyList = recent
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isResult) "Запрос к ИИ — показание прибора" else "Запрос к ИИ — лист наряда") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 3,
+                )
+                if (builtin.isNotEmpty()) {
+                    Text("Готовые (встроенные)", style = MaterialTheme.typography.labelLarge)
+                    builtin.forEach { preset ->
+                        PromptRow(
+                            label = preset.title,
+                            onPick = { text = preset.text },
+                            onDelete = null,
+                        )
+                    }
+                }
+                if (savedList.isNotEmpty()) {
+                    Text("Мои готовые", style = MaterialTheme.typography.labelLarge)
+                    savedList.forEach { row ->
+                        PromptRow(
+                            label = row.text,
+                            onPick = { text = row.text },
+                            onDelete = {
+                                scope.launch {
+                                    graph.dao.deletePrompt(row.id)
+                                    refresh++
+                                }
+                            },
+                        )
+                    }
+                }
+                if (historyList.isNotEmpty()) {
+                    Text("История", style = MaterialTheme.typography.labelLarge)
+                    historyList.forEach { row ->
+                        PromptRow(
+                            label = row.text,
+                            onPick = { text = row.text },
+                            onDelete = {
+                                scope.launch {
+                                    graph.dao.deletePrompt(row.id)
+                                    refresh++
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onStart(text) }) { Text("Распознать") } },
+        dismissButton = {
+            TextButton(onClick = {
+                scope.launch {
+                    val t = text.trim()
+                    if (t.isNotEmpty()) {
+                        // уже учтённый запрос просто помечаем готовым, нового не заводим
+                        val known = graph.dao.findPrompt(photo.kind, t)
+                        if (known != null) graph.dao.updatePrompt(known.copy(saved = true))
+                        else graph.dao.insertPrompt(AiPrompt(kind = photo.kind, text = t, saved = true))
+                        refresh++
+                    }
+                }
+            }) { Text("Сохранить как готовый") }
+        },
+    )
+}
+
+/** Строка выбора запроса: текст целиком не показываем, только первая строка. */
+@Composable
+private fun PromptRow(label: String, onPick: () -> Unit, onDelete: (() -> Unit)?) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = onPick, modifier = Modifier.weight(1f)) {
+            Text(
+                label,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Start,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (onDelete != null) {
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Filled.Close, contentDescription = "Удалить", modifier = Modifier.size(18.dp))
+            }
+        }
     }
 }
 

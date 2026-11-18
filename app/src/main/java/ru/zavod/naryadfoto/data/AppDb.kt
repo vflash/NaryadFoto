@@ -73,6 +73,21 @@ data class Photo(
     val capturedAt: Long = System.currentTimeMillis(),
 )
 
+/**
+ * Запрос к ИИ: пользователь может менять текст под конкретное задание.
+ * kind определяет, где запрос предлагается (лист наряда / фото результата);
+ * saved=1 — пользователь сохранил его как «готовый», остальные — история.
+ */
+@Entity(tableName = "ai_prompts")
+data class AiPrompt(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val kind: PhotoKind,
+    val text: String,
+    val saved: Boolean = false,
+    val useCount: Int = 0,
+    val lastUsedAt: Long = System.currentTimeMillis(),
+)
+
 data class ZanieListItem(@Embedded val zanie: Zanie, val naryadCount: Int)
 
 data class NaryadListItem(
@@ -154,9 +169,38 @@ interface AppDao {
 
     @Query("SELECT * FROM photos WHERE id = :id")
     suspend fun getPhoto(id: Long): Photo?
+
+    // Запросы к ИИ: сохранённые «готовые» и история использованных
+    @Insert
+    suspend fun insertPrompt(prompt: AiPrompt): Long
+
+    @Update
+    suspend fun updatePrompt(prompt: AiPrompt)
+
+    @Query("DELETE FROM ai_prompts WHERE id = :id")
+    suspend fun deletePrompt(id: Long)
+
+    @Query("SELECT * FROM ai_prompts WHERE kind = :kind AND text = :text LIMIT 1")
+    suspend fun findPrompt(kind: PhotoKind, text: String): AiPrompt?
+
+    @Query("SELECT * FROM ai_prompts WHERE kind = :kind AND saved = 1 ORDER BY lastUsedAt DESC")
+    suspend fun savedPrompts(kind: PhotoKind): List<AiPrompt>
+
+    @Query(
+        """
+        SELECT * FROM ai_prompts
+        WHERE kind = :kind AND saved = 0 AND lastUsedAt > 0
+        ORDER BY lastUsedAt DESC LIMIT 8
+        """
+    )
+    suspend fun recentPrompts(kind: PhotoKind): List<AiPrompt>
 }
 
-@Database(entities = [Zanie::class, Naryad::class, Photo::class], version = 2, exportSchema = false)
+@Database(
+    entities = [Zanie::class, Naryad::class, Photo::class, AiPrompt::class],
+    version = 3,
+    exportSchema = false,
+)
 @TypeConverters(Converters::class)
 abstract class AppDb : RoomDatabase() {
     abstract fun dao(): AppDao
@@ -201,10 +245,25 @@ abstract class AppDb : RoomDatabase() {
             }
         }
 
+        // Версия 3: таблица запросов к ИИ; фото и наряды не трогаем.
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_prompts` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL," +
+                        "`kind` INTEGER NOT NULL," +
+                        "`text` TEXT NOT NULL," +
+                        "`saved` INTEGER NOT NULL," +
+                        "`useCount` INTEGER NOT NULL," +
+                        "`lastUsedAt` INTEGER NOT NULL)"
+                )
+            }
+        }
+
         fun get(context: Context): AppDb =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(context, AppDb::class.java, "naryad.db")
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }
