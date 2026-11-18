@@ -10,6 +10,9 @@ import ru.zavod.naryadfoto.ui.NaryadFotoTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        // стеки необработанных исключений — в файл, иначе после вылета причину
+        // не восстановить (adb у владельца нет); попадёт в копию журнала движка
+        CrashLog.install(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContent {

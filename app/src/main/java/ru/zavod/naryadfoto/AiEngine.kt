@@ -363,8 +363,17 @@ class AiEngine(private val appContext: Context) {
             "ответ ${sec(s[4])} с (${s[7]} ток." + (if (rate > 0) ", $rate ток/с)" else ")")
     }
 
-    /** Журнал движка: выбор ускоряющих ядер, предупреждения llama/ggml и метки этапов. */
-    fun engineLog(): String = runCatching { nativeEngineLog() }.getOrDefault("")
+    /** Журнал движка: выбор ускоряющих ядер, предупреждения llama/ggml и метки этапов.
+     * Если приложение падало — в начало добавляем стек из CrashLog (его чинить
+     * нужно именно по нему: runCatching не спасает от нативного вылета процесса). */
+    fun engineLog(): String {
+        val crash = runCatching {
+            val f = CrashLog.fileFor(appContext)
+            if (f.exists()) "─── СБОЙ ПРИЛОЖЕНИЯ (хвост) ───\n" + f.readText().takeLast(2000) + "\n"
+            else ""
+        }.getOrDefault("")
+        return crash + runCatching { nativeEngineLog() }.getOrDefault("")
+    }
 
     external fun nativeInit(modelPath: String, mmprojPath: String, nThreads: Int): Long
     external fun nativeStats(handle: Long): LongArray?

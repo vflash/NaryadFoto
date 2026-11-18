@@ -52,6 +52,27 @@ std::string engine_log_text() {
     return out;
 }
 
+// журнал пересыпается в Java через NewStringUTF; битые байты (не UTF-8) и
+// управляющие символы в строке движка могут уронить процесс при копировании
+// журнала — оставляем только корректные последовательности UTF-8, остальное «?»
+void sanitize_utf8(std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char) s[i];
+        if (c < 0x20 || c == 0x7F) { out += ' '; ++i; continue; }
+        if (c < 0x80) { out += (char) c; ++i; continue; }
+        size_t len = c >= 0xF0 ? 4 : (c >= 0xE0 ? 3 : (c >= 0xC0 ? 2 : 0));
+        bool ok = len != 0 && i + len <= s.size();
+        for (size_t j = 1; ok && j < len; ++j) {
+            ok = ((unsigned char) s[i + j] & 0xC0) == 0x80;
+        }
+        if (ok) { out.append(s, i, len); i += len; } else { out += '?'; ++i; }
+    }
+    s.swap(out);
+}
+
 void log_to_logcat(ggml_log_level level, const char * text, void * /*user_data*/) {
     // DEBUG-сообщения llama.cpp (устройство графа на каждый микропакет — сотни строк)
     // забивают и кольцевой журнал на 500 строк, и logcat — полезное не прочитать;
@@ -63,6 +84,7 @@ void log_to_logcat(ggml_log_level level, const char * text, void * /*user_data*/
     // строки ggml могут не иметь \0 на конце куска — печатаем как есть, до \n
     std::string s(text);
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    sanitize_utf8(s);
     if (!s.empty()) {
         __android_log_write(prio, LOG_TAG, s.c_str());
         // дамп списка тензоров mtmd (сотни строк «tensor[NNN]») в журнал копирования
