@@ -373,6 +373,7 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
         val clipboard = LocalClipboardManager.current
         val context = LocalContext.current
         var copied by remember(aiText) { mutableStateOf(false) }
+        var copiedLog by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { aiStage = "idle" },
             title = { Text("Результат распознавания") },
@@ -398,6 +399,14 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.verticalScroll(rememberScrollState()),
                     )
+                    // журнал движка: какие ускоряющие ядра реально выбрал движок —
+                    // по нему видно, включилось ли ускорение снимков или нет
+                    TextButton(onClick = {
+                        clipboard.setText(
+                            AnnotatedString("${graph.ai.engineLog()}\n${appBuildLabel(context)}"),
+                        )
+                        copiedLog = true
+                    }) { Text(if (copiedLog) "Журнал скопирован ✓" else "Скопировать журнал движка") }
                 }
             },
             confirmButton = {
@@ -415,10 +424,23 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
         val clipboard = LocalClipboardManager.current
         val context = LocalContext.current
         var copiedMsg by remember(aiMsg) { mutableStateOf(false) }
+        var copiedMsgLog by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { aiStage = "idle" },
             title = { Text("ИИ") },
-            text = { Text(aiMsg!!) },
+            text = {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(aiMsg!!)
+                    // журнал движка после отмены: видно, какие ядра движок выбрал
+                    // для ускорения снимков, даже не дожидаясь результата
+                    TextButton(onClick = {
+                        clipboard.setText(
+                            AnnotatedString("${graph.ai.engineLog()}\n${appBuildLabel(context)}"),
+                        )
+                        copiedMsgLog = true
+                    }) { Text(if (copiedMsgLog) "Журнал скопирован ✓" else "Скопировать журнал движка") }
+                }
+            },
             confirmButton = { TextButton(onClick = { aiStage = "idle" }) { Text("Понятно") } },
             // в этом окне бывают замеры после отмены — пусть копируются так же,
             // мерить скорость можно, не дожидаясь конца распознавания

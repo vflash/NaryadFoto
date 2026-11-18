@@ -363,6 +363,9 @@ class AiEngine(private val appContext: Context) {
             "ответ ${sec(s[4])} с (${s[7]} ток." + (if (rate > 0) ", $rate ток/с)" else ")")
     }
 
+    /** Журнал движка: выбор ускоряющих ядер, предупреждения llama/ggml и метки этапов. */
+    fun engineLog(): String = runCatching { nativeEngineLog() }.getOrDefault("")
+
     external fun nativeInit(modelPath: String, mmprojPath: String, nThreads: Int): Long
     external fun nativeStats(handle: Long): LongArray?
     external fun nativeRecognize(handle: Long, imagePath: String, prompt: String, nPredict: Int, imageMaxTokens: Int): ByteArray?
@@ -371,4 +374,5 @@ class AiEngine(private val appContext: Context) {
     external fun nativeProgress(handle: Long): Long
     external fun nativeLastError(handle: Long): String?
     external fun nativeInitError(): String?
+    external fun nativeEngineLog(): String
 }

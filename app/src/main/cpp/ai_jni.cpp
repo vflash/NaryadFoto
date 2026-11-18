@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
 #include <thread>
 #include <string>
 #include <vector>
@@ -30,6 +31,27 @@
 
 namespace {
 
+// журнал движка: без adb logcat недоступен владельцу, поэтому каждую строку
+// движка (llama/ggml/mtmd — там kleidiai сообщает, какие ядра ускорения он
+// выбрал) дублируем в кольцевой буфер и отдаём Kotlin для копирования
+std::mutex g_log_mtx;
+std::vector<std::string> g_engine_log;
+
+void note_log(const std::string & s) {
+    std::lock_guard<std::mutex> lk(g_log_mtx);
+    if (g_engine_log.size() >= 500) {
+        g_engine_log.erase(g_engine_log.begin(), g_engine_log.begin() + 100);
+    }
+    g_engine_log.push_back(s);
+}
+
+std::string engine_log_text() {
+    std::lock_guard<std::mutex> lk(g_log_mtx);
+    std::string out;
+    for (const auto & s : g_engine_log) { out += s; out += '\n'; }
+    return out;
+}
+
 void log_to_logcat(ggml_log_level level, const char * text, void * /*user_data*/) {
     int prio = ANDROID_LOG_INFO;
     if (level == GGML_LOG_LEVEL_ERROR) prio = ANDROID_LOG_ERROR;
@@ -37,7 +59,10 @@ void log_to_logcat(ggml_log_level level, const char * text, void * /*user_data*/
     // строки ggml могут не иметь \0 на конце куска — печатаем как есть, до \n
     std::string s(text);
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-    if (!s.empty()) __android_log_write(prio, LOG_TAG, s.c_str());
+    if (!s.empty()) {
+        __android_log_write(prio, LOG_TAG, s.c_str());
+        note_log(s);
+    }
 }
 
 bool abort_cb(void * user_data) {
@@ -247,6 +272,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
 
     ggml_backend_load_all();
     mtmd_helper_log_set(log_to_logcat, nullptr);
+    // kleidiai печатает выбор ускоряющих ядер через собственный ggml-логгер —
+    // без него эти строки не попадут ни в logcat, ни в журнал для копирования
+    ggml_log_set(log_to_logcat, nullptr);
+    note_log("движок: загрузка модели в память — старт");
 
     const std::string model = jstring_to_utf8(env, modelPath);
     const std::string mmproj = jstring_to_utf8(env, mmprojPath);
@@ -349,6 +378,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
     e->enc_t0_ms = -1;
     e->enc_t1_ms = -1;
     const long long t_all0 = now_ms();
+    note_log("распознавание: старт (приковка ядер выполнена)");
 
     // эта нить тоже участвует в расчётах (главная в пуле ggml) — приковуем и её:
     // корутина Kotlin могла попасть на другой поток пула с обычной маскировкой
@@ -459,6 +489,9 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
                                  ? e->enc_t1_ms - e->enc_t0_ms : 0;
         e->st_enc = enc_ms;
         e->st_pre = (pic_ms > enc_ms ? pic_ms - enc_ms : 0) + txt_ms;
+        char encnote[96];
+        snprintf(encnote, sizeof(encnote), "распознавание: кодировщик снимка %lld мс", enc_ms);
+        note_log(encnote);
         if (res != 0) {
             LOGE("prompt eval failed (cancelled?) res=%d", res);
             e->last_error = "модель не смогла обработать запрос (код " + std::to_string(res) + ") — вероятно, не хватило ОЗУ";
@@ -512,6 +545,16 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
          (long long) e->st_total.load(), (long long) e->st_load.load(), (long long) e->st_enc.load(),
          (long long) e->st_pre.load(), (long long) e->st_gen.load(),
          (long long) e->st_itok.load(), (long long) e->st_ptok.load(), (long long) e->st_gtok.load());
+    {
+        char zamer[256];
+        snprintf(zamer, sizeof(zamer),
+                 "замеры: всего=%lld чтение=%lld кодировщик=%lld предзаполнение=%lld генерация=%lld мс;"
+                 " токены: снимок=%lld промпт=%lld ответ=%lld",
+                 (long long) e->st_total.load(), (long long) e->st_load.load(), (long long) e->st_enc.load(),
+                 (long long) e->st_pre.load(), (long long) e->st_gen.load(),
+                 (long long) e->st_itok.load(), (long long) e->st_ptok.load(), (long long) e->st_gtok.load());
+        note_log(zamer);
+    }
 
     if (e->cancel.load()) {
         e->last_error = "операция отменена";
@@ -564,6 +607,13 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeLastError(JNIEnv * env, jobject /*thiz*/
     auto * e = reinterpret_cast<Engine *>(handle);
     if (!e || e->last_error.empty()) return nullptr;
     return env->NewStringUTF(e->last_error.c_str());
+}
+
+// журнал движка: строки llama/ggml/mtmd (выбор ускоряющих ядер, предупреждения)
+// плюс наши метки этапов — Kotlin отдаёт его кнопке «Скопировать журнал»
+JNIEXPORT jstring JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeEngineLog(JNIEnv * env, jobject /*thiz*/) {
+    return env->NewStringUTF(engine_log_text().c_str());
 }
 
 // человекочитаемая причина последнего сбоя загрузки движка в ОЗУ
