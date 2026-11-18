@@ -17,6 +17,7 @@
 #include <mutex>
 #include <thread>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ggml.h"
@@ -146,6 +147,14 @@ struct Engine {
     std::atomic<long long> st_gtok{0};   // сгенерировано токенов
     std::atomic<long long> enc_t0_ms{-1}; // первое/последнее срабатывание колбэка графа кодировщика
     std::atomic<long long> enc_t1_ms{-1};
+    // профиль vision-кодировщика: планировщик вызывает cb_eval на каждом узле его
+    // графа, поэтому можно копить время по типам операций — так видно, что именно
+    // «съедает» минуту на телефоне (главняя проблема скорости пока)
+    long long prof_t0 = -1;               // момент запроса расчёта текущего узла
+    int prof_nodes_total = 0;            // узлов кодировщика в этом прогоне
+    int enc_nodes_last = 0;              // узлов графа в прошлом прогоне — знаменатель прогресса
+    std::unordered_map<std::string, long long> prof_ms;
+    std::unordered_map<std::string, int> prof_nodes;
 };
 
 // причина отказа загрузки движка — она вне Engine, т.к. движок не создан
@@ -165,14 +174,28 @@ bool mtmd_prog(float progress, void * user_data) {
 // графа, поэтому отмена снимка ловится за доли секунды, а не после всего encode.
 // ask=true — «нужен ли узел»: отказ растянул бы остаток графа в один расчёт,
 // поэтому узел всегда «нужен», а срываемся на ask=false сразу после его расчёта.
-bool mtmd_eval_cb(ggml_tensor * /*t*/, bool ask, void * user_data) {
+bool mtmd_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
     auto * e = static_cast<Engine *>(user_data);
     // заодно отмечаем границы работы кодировщика: первое срабатывание — старт
     // графа, каждое следующее — он ещё работает; последний узел закрывает окно
     const long long tnow = now_ms();
     if (e->enc_t0_ms.load(std::memory_order_relaxed) < 0) e->enc_t0_ms = tnow;
     e->enc_t1_ms = tnow;
-    if (ask) return true;
+    if (ask) {
+        e->prof_t0 = tnow;
+        return true;
+    }
+    // узел посчитан: заводим профиль по типам операций и настоящий прогресс
+    // стадии «обработка снимка» (прошлый прогон подсказывает число узлов графа)
+    if (e->prof_t0 >= 0) {
+        const char * op = ggml_op_name(t->op);
+        e->prof_ms[op] += tnow - e->prof_t0;
+        e->prof_nodes[op]++;
+        e->prof_t0 = -1;
+    }
+    e->prog_phase = 1;
+    e->prog_a = ++e->prof_nodes_total;
+    e->prog_b = e->enc_nodes_last;
     return !e->cancel.load(std::memory_order_relaxed);
 }
 
@@ -431,6 +454,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
                       &e->st_gen, &e->st_itok, &e->st_ptok, &e->st_gtok }) p->store(0);
     e->enc_t0_ms = -1;
     e->enc_t1_ms = -1;
+    e->prof_t0 = -1;
+    e->prof_nodes_total = 0;
+    e->prof_ms.clear();
+    e->prof_nodes.clear();
     const long long t_all0 = now_ms();
     note_log("распознавание: старт (приковка ядер выполнена)");
 
@@ -546,6 +573,22 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         char encnote[96];
         snprintf(encnote, sizeof(encnote), "распознавание: кодировщик снимка %lld мс", enc_ms);
         note_log(encnote);
+        // профиль кодировщика в журнал: топ-5 типов узлов по времени — по нему
+        // видно, какой операцией на этом телефоне мерзнет vision-граф
+        e->enc_nodes_last = e->prof_nodes_total;
+        if (enc_ms > 0 && !e->prof_ms.empty()) {
+            std::vector<std::pair<std::string, long long>> top(e->prof_ms.begin(), e->prof_ms.end());
+            std::sort(top.begin(), top.end(),
+                      [](const auto & a, const auto & b) { return a.second > b.second; });
+            std::string prof = "профиль кодировщика: " + std::to_string(e->prof_nodes_total)
+                             + " узлов / " + std::to_string(enc_ms) + " мс — ";
+            for (size_t i = 0; i < top.size() && i < 5; i++) {
+                if (i) prof += ", ";
+                prof += top[i].first + " " + std::to_string(top[i].second) + " мс × "
+                      + std::to_string(e->prof_nodes[top[i].first]);
+            }
+            note_log(std::move(prof));
+        }
         if (res != 0) {
             LOGE("prompt eval failed (cancelled?) res=%d", res);
             e->last_error = "модель не смогла обработать запрос (код " + std::to_string(res) + ") — вероятно, не хватило ОЗУ";

@@ -331,11 +331,22 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                     } else {
                         when (p.phase) {
                             1 -> {
-                                LinearProgressIndicator(Modifier.fillMaxWidth())
-                                Text(
-                                    "Обрабатываем снимок — уже ${aiSeconds} с…",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
+                                // кодировщик считает узлы графа; их число берём из прошлого
+                                // прогона — в первый раз остаётся «бесконечная» полоса
+                                if (p.b > 0) {
+                                    val frac = (p.a.toFloat() / p.b).coerceIn(0f, 1f)
+                                    LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                                    Text(
+                                        "Обрабатываем снимок: ${p.a * 100 / p.b}% — уже ${aiSeconds} с…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                } else {
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    Text(
+                                        "Обрабатываем снимок — уже ${aiSeconds} с…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                }
                             }
                             2 -> {
                                 val frac = (p.a.toFloat() / p.b).coerceIn(0f, 1f)
