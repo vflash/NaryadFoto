@@ -184,40 +184,50 @@ bool pin_to_big_cores(int want) {
         dlsym(RTLD_DEFAULT, "sched_setaffinity"));
     if (!set_aff) return false;
 
-    long freq[32] = {0};
+    // «ёмкость» ядра (условные DMIPS, 0..1024) ядро ядра различает надёжнее,
+    // чем максимальная частота: на некоторых Xiaomi частоты во всех ядрах
+    // одинаковые, и по частотам можно ошибиться ядром вниз. Частоту используем
+    // как запасной вариант, если ёмкости в системе нет.
+    long val[32] = {0};
     int ncpu = 0;
     for (int i = 0; i < 32; i++) {
         char path[128];
-        snprintf(path, sizeof(path),
-                 "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
         FILE * f = fopen(path, "r");
-        if (!f) break;
+        if (!f) {
+            snprintf(path, sizeof(path),
+                     "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+            f = fopen(path, "r");
+            if (!f) break;
+        }
         long v = 0;
         if (fscanf(f, "%ld", &v) != 1) v = 0;
         fclose(f);
-        freq[ncpu++] = v;
+        val[ncpu++] = v;
     }
-    long top = 0;
-    for (int i = 0; i < ncpu; i++) if (freq[i] > top) top = freq[i];
-    if (top == 0) return false;
+    if (ncpu == 0) return false;
 
-    // «большие» ядра — те, у которых максимальная частота не ниже 80% лучшей:
-    // в 8+ Gen 1 так остаются X2 и три A710 — ровно столько нитей у движка.
+    // порядок ядер от самых быстрых к медленным (сортировка выбором — ядер мало)
+    int order[32];
+    for (int i = 0; i < ncpu; i++) order[i] = i;
+    for (int a = 0; a < ncpu; a++)
+        for (int b = a + 1; b < ncpu; b++)
+            if (val[order[b]] > val[order[a]]) {
+                int t = order[a]; order[a] = order[b]; order[b] = t;
+            }
+    if (val[order[0]] == val[order[ncpu - 1]]) return false; // ядра одинаковые — приковка бессмысленна
+
+    // берём ровно столько самых ёмких ядер, сколько нитей у движка:
+    // в 8+ Gen 1 это X2 и три A710
     cpu_set_t set;
     CPU_ZERO(&set);
-    int chosen = 0;
-    for (int i = 0; i < ncpu && chosen < want; i++) {
-        if (freq[i] * 5 >= top * 4) {
-            CPU_SET(i, &set);
-            chosen++;
-        }
-    }
-    if (chosen == 0) return false;
+    int chosen = want < ncpu ? want : ncpu;
+    for (int k = 0; k < chosen; k++) CPU_SET(order[k], &set);
     if (set_aff(0, sizeof(set), &set) != 0) {
         LOGE("приковка нитей: ядро отказало (errno %d)", errno);
         return false;
     }
-    LOGI("приковали расчётные нити к %d большим ядрам", chosen);
+    LOGI("приковали расчётные нити к %d ядрам (ёмкость %ld)", chosen, val[order[chosen - 1]]);
     return true;
 }
 
