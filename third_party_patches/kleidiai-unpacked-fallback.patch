@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
-index 57a4a56..1201a7e 100644
+index 57a4a56..1a67ddf 100644
 --- a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
 +++ b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
-@@ -1493,9 +1493,20 @@ class tensor_traits : public ggml::cpu::tensor_traits {
+@@ -1493,9 +1493,24 @@ class tensor_traits : public ggml::cpu::tensor_traits {
  
  public:
      int repack(struct ggml_tensor * tensor, const void * data, size_t data_size) {
@@ -15,6 +15,10 @@ index 57a4a56..1201a7e 100644
 +        // прежний assert ронял приложение при загрузке модели (именно так крашилась сборка 8).
 +        // get_alloc_size ниже резервирует под такую вес ровно ggml_nbytes, поэтому пишем её
 +        // «как есть»: умножения с ней считает общий путь ggml-cpu, а ускоряются q8_0/q4_0/q4_k.
++        // Строка перед упаковкой каждой веси — чтобы после нативного вылета (сборка 14 упала
++        // именно при упаковке mmproj) хвост дискового журнала называл последнюю весу-виновницу.
++        GGML_LOG_INFO("kleidiai: repack %s (%s, %zu x %zu)\n", tensor->name,
++                      ggml_type_name(tensor->type), (size_t) tensor->ne[0], (size_t) tensor->ne[1]);
 +        if (tensor->type != GGML_TYPE_Q4_0 && tensor->type != GGML_TYPE_Q4_K &&
 +            tensor->type != GGML_TYPE_Q8_0 && tensor->type != GGML_TYPE_Q6_K &&
 +            tensor->type != GGML_TYPE_F32) {
@@ -26,7 +30,7 @@ index 57a4a56..1201a7e 100644
          const size_t n = tensor->ne[1];
          const size_t k = tensor->ne[0];
  
-@@ -1858,6 +1869,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+@@ -1858,6 +1873,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
      ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
          if (op->op == GGML_OP_MUL_MAT) {
              if (op->src[0]->buffer && op->src[0]->buffer->buft->context == this) {

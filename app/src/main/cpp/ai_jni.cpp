@@ -7,10 +7,15 @@
 #include <dlfcn.h>
 #include <sched.h>
 
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -38,12 +43,62 @@ namespace {
 std::mutex g_log_mtx;
 std::vector<std::string> g_engine_log;
 
-void note_log(const std::string & s) {
-    std::lock_guard<std::mutex> lk(g_log_mtx);
-    if (g_engine_log.size() >= 500) {
-        g_engine_log.erase(g_engine_log.begin(), g_engine_log.begin() + 100);
+// зачем журнал на диске: нативный вылет (GGML_ASSERT, сигнал) убивает процесс вместе
+// с буфером в памяти — после такого вылета владельцу снимать нечего (сборка 14 падала
+// при загрузке mmproj, и журнал не собрать). Каждую строку дублируем в engine.log;
+// обработчик сигналов дописывает туда же строку о самом вылете.
+char g_journal_path[512] = {0};
+
+// маленькое целое в шестнадцатеричную строку без malloc/printf — безопасно из обработчика
+int fmt_hex(unsigned long long v, char * buf) {
+    static const char xd[] = "0123456789abcdef";
+    char tmp[17]; int t = 0, n = 0;
+    buf[n++] = '0'; buf[n++] = 'x';
+    do { tmp[t++] = xd[v & 15]; v >>= 4; } while (v);
+    while (t) buf[n++] = tmp[--t];
+    buf[n++] = '\n';
+    return n;
+}
+
+void crash_handler(int sig, siginfo_t * info, void *) {
+    if (g_journal_path[0]) {
+        int fd = open(g_journal_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd >= 0) {
+            static const char pre[] = "\n─── НАТИВНЫЙ ВЫЛЕТ: сигнал ";
+            (void)!write(fd, pre, sizeof(pre) - 1);
+            int s = sig; char num[8]; int n = 0;
+            do { num[n++] = char('0' + s % 10); s /= 10; } while (s);
+            while (n) { char c = num[--n]; (void)!write(fd, &c, 1); }
+            static const char mid[] = ", адрес сбоя ";
+            (void)!write(fd, mid, sizeof(mid) - 1);
+            char hex[24];
+            int hn = fmt_hex((unsigned long long) (uintptr_t) info->si_addr, hex);
+            (void)!write(fd, hex, hn);
+            static const char post[] = " (журнал выше — вплоть до точки вылета)\n";
+            (void)!write(fd, post, sizeof(post) - 1);
+            close(fd);
+        }
     }
-    g_engine_log.push_back(s);
+    // отдаём смерть обычному обработчику, чтобы ОС отработала вылет как обычно
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, nullptr);
+    raise(sig);
+}
+
+void note_log(const std::string & s) {
+    {
+        std::lock_guard<std::mutex> lk(g_log_mtx);
+        if (g_engine_log.size() >= 500) {
+            g_engine_log.erase(g_engine_log.begin(), g_engine_log.begin() + 100);
+        }
+        g_engine_log.push_back(s);
+    }
+    if (g_journal_path[0]) {  // и на диск — эта копия переживает любой вылет процесса
+        FILE * f = fopen(g_journal_path, "a");
+        if (f) { fputs(s.c_str(), f); fputc('\n', f); fclose(f); }
+    }
 }
 
 std::string engine_log_text() {
@@ -716,6 +771,34 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeLastError(JNIEnv * env, jobject /*thiz*/
 JNIEXPORT jstring JNICALL
 Java_ru_zavod_naryadfoto_AiEngine_nativeEngineLog(JNIEnv * env, jobject /*thiz*/) {
     return env->NewStringUTF(engine_log_text().c_str());
+}
+
+// вызывается Kotlin сразу после загрузки библиотеки: путь папки ai — в него кладётся
+// engine.log; файл НЕ чистим при запуске — смысл дискового журнала в том, чтобы после
+// вылета рассказать, что было в предыдущем запуске. SIGSEGV не перехватываем: им
+// заведует ART (обычные Java-исключения), глушить его нельзя.
+JNIEXPORT void JNICALL
+Java_ru_zavod_naryadfoto_AiEngine_nativeSetPaths(JNIEnv * env, jobject /*thiz*/, jstring dir) {
+    const char * d = env->GetStringUTFChars(dir, nullptr);
+    snprintf(g_journal_path, sizeof(g_journal_path), "%s/engine.log", d);
+    env->ReleaseStringUTFChars(dir, d);
+    static std::once_flag once;
+    std::call_once(once, [] {
+        static stack_t ss;
+        static char altstack[64 * 1024];
+        memset(&ss, 0, sizeof(ss));
+        ss.ss_sp = altstack; ss.ss_size = sizeof(altstack); ss.ss_flags = 0;
+        sigaltstack(&ss, nullptr);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = crash_handler;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        for (int s : {SIGABRT, SIGBUS, SIGILL, SIGFPE}) {  // GGML_ASSERT -> abort -> SIGABRT
+            sigaction(s, &sa, nullptr);
+        }
+        note_log("=== запуск приложения: журнал движка дублируется на диск ===");
+    });
 }
 
 // человекочитаемая причина последнего сбоя загрузки движка в ОЗУ

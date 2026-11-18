@@ -100,6 +100,11 @@ class AiEngine(private val appContext: Context) {
     val mmprojFile = File(aiDir, "mmproj.gguf")
 
     init {
+        // журнал движка на диске: при нативном вылете буфер в памяти гибнет вместе
+        // с процессом (крах сборки 14 при загрузке — снимать было нечего), файловая
+        // копия переживает вылет, а строку о самом вылете дописывает обработчик
+        // сигналов в ai_jni.cpp — точка краха видна по хвосту журнала
+        if (LIB_OK) runCatching { nativeSetPaths(aiDir.absolutePath) }
         // прежние сборки: качали непарный Q4_K_M, а скачанный считали готовым
         // по одному размеру (>100 МБ) — оборванный поток проходил. Ровно один раз
         // чистим файлы модели под контроль точного размера (файлы модели — не фото).
@@ -381,14 +386,25 @@ class AiEngine(private val appContext: Context) {
 
     /** Журнал движка: выбор ускоряющих ядер, предупреждения llama/ggml и метки этапов.
      * Если приложение падало — в начало добавляем стек из CrashLog (его чинить
-     * нужно именно по нему: runCatching не спасает от нативного вылета процесса). */
+     * нужно именно по нему: runCatching не спасает от нативного вылета процесса).
+     * Надёжнее кольцевого буфера в памяти его дисковая копия (engine.log): она
+     * переживает нативный вылет, поэтому после краха журнал снимаем именно с неё. */
     fun engineLog(): String {
         val crash = runCatching {
             val f = CrashLog.fileFor(appContext)
             if (f.exists()) "─── СБОЙ ПРИЛОЖЕНИЯ (хвост) ───\n" + f.readText().takeLast(2000) + "\n"
             else ""
         }.getOrDefault("")
-        return crash + runCatching { nativeEngineLog() }.getOrDefault("")
+        val disk = runCatching {
+            val f = File(aiDir, "engine.log")
+            // растущий файл читаем с конца: в буфер обмена влезает не всё, а важен
+            // именно хвост — последние события перед вылетом
+            if (f.exists()) "─── ЖУРНАЛ ДВИЖКА (копия с диска, запуски подряд) ───\n" +
+                f.readText().takeLast(40_000) + "\n"
+            else ""
+        }.getOrDefault("")
+        return crash + if (disk.isNotEmpty()) disk
+        else runCatching { nativeEngineLog() }.getOrDefault("")
     }
 
     external fun nativeInit(modelPath: String, mmprojPath: String, nThreads: Int): Long
@@ -400,4 +416,5 @@ class AiEngine(private val appContext: Context) {
     external fun nativeLastError(handle: Long): String?
     external fun nativeInitError(): String?
     external fun nativeEngineLog(): String
+    external fun nativeSetPaths(dir: String)
 }
