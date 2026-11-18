@@ -95,9 +95,20 @@ void log_to_logcat(ggml_log_level level, const char * text, void * /*user_data*/
     }
 }
 
+// единственная точка во всём ggml-CPU, откуда приходит статус ABORTED (=1):
+// поток-пул опрашивает этот колбэк после каждого узла графа. При «failed to
+// decode image» в журнале не видно, взведён ли флаг отмены на самом деле —
+// помечаем первое срабатывание строкой в журнал (один раз за прогон: колбэк
+// опрашивается на каждом узле, иначе журнал встанет горлом)
+std::atomic<bool> g_abort_shown{false};
+
 bool abort_cb(void * user_data) {
     auto * flag = static_cast<std::atomic<bool> *>(user_data);
-    return flag->load(std::memory_order_relaxed);
+    const bool on = flag->load(std::memory_order_relaxed);
+    if (on && !g_abort_shown.exchange(true)) {
+        note_log("движок: вычисление прервано флагом отмены");
+    }
+    return on;
 }
 
 bool progress_allow(float /*progress*/, void * user_data) {
@@ -411,6 +422,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         ~BusyGuard() { e->busy = false; }
     } guard{e};
     e->cancel = false;
+    g_abort_shown = false;
     e->last_error.clear();
     e->prog_phase = 0;
     e->prog_a = 0;
@@ -599,6 +611,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
     }
 
     if (e->cancel.load()) {
+        note_log("распознавание: прервано — флаг отмены взведён");
         e->last_error = "операция отменена";
         return nullptr;
     }
@@ -612,7 +625,11 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
 JNIEXPORT void JNICALL
 Java_ru_zavod_naryadfoto_AiEngine_nativeCancel(JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
     auto * e = reinterpret_cast<Engine *>(handle);
-    if (e) e->cancel = true;
+    if (e) {
+        // видно в журнале: отмену запросил владелец кнопкой, а не движок сам
+        note_log("движок: отмена запрошена из интерфейса");
+        e->cancel = true;
+    }
 }
 
 // ход распознавания: (этап<<42) | (сделано<<21) | всего; 0,0,0 — идёт не распознавание
@@ -669,6 +686,7 @@ JNIEXPORT void JNICALL
 Java_ru_zavod_naryadfoto_AiEngine_nativeUnload(JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
     auto * e = reinterpret_cast<Engine *>(handle);
     if (!e) return;
+    note_log("движок: выгрузка модели из памяти");
     e->cancel = true;
     // дождаться завершения распознавания, иначе free уронит процесс
     while (e->busy.load()) {
