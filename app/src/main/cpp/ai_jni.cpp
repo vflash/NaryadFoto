@@ -61,7 +61,11 @@ void log_to_logcat(ggml_log_level level, const char * text, void * /*user_data*/
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
     if (!s.empty()) {
         __android_log_write(prio, LOG_TAG, s.c_str());
-        note_log(s);
+        // дамп списка тензоров mtmd (сотни строк «tensor[NNN]») в журнал копирования
+        // не кладём — он только шумит; в logcat он по-прежнему виден целиком
+        if (s.find("tensor[") == std::string::npos) {
+            note_log(s);
+        }
     }
 }
 

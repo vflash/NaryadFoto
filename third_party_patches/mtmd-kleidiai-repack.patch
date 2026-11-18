@@ -1,0 +1,35 @@
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 9669afc..fce4c5e 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -10,6 +10,9 @@
+ #include "llama.h"
+ #include "../src/llama-ext.h"
+ 
++// патч NaryadFoto: тип спец-буфера KleidiAI для переупаковки весов кодировщика
++#include "../../ggml/src/ggml-cpu/kleidiai/kleidiai.h"
++
+ // fix problem with std::min and std::max
+ #if defined(_WIN32)
+ #define WIN32_LEAN_AND_MEAN
+@@ -729,6 +732,20 @@ struct mtmd_context {
+         ggml_backend_buffer_type_t buft = device
+             ? ggml_backend_dev_buffer_type(device)
+             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
++        // патч NaryadFoto (подробности: third_party_patches/mtmd-kleidiai-repack.patch):
++        // веса визуального кодировщика на CPU отдаём спец-буферу KleidiAI — при загрузке
++        // они переупакуются, и матричные умножения ускорятся в разы (на основной модели
++        // это уже измерено: предзаполнение промпта 1.8 с -> 0.3 с). Обычно загрузчик берёт
++        // простой буфер, KleidiAI к весам кодировщика не применяется, и кодировщик на телефоне
++        // считался 62 с. Тем формам, у которых нет подходящего ядра, буфер делает обычную
++        // memcpy-загрузку, и они считаются как раньше — поведение не меняется.
++        ggml_backend_dev_t weight_dev = ggml_backend_buft_get_device(buft);
++        if (weight_dev && ggml_backend_dev_type(weight_dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            ggml_backend_buffer_type_t kbuft = ggml_backend_cpu_kleidiai_buffer_type();
++            if (kbuft) {
++                buft = kbuft;
++            }
++        }
+         models = mtmd_model_load(mmproj_fname, model_params, buft);
+ 
+         // soprano and pocket-tts without voice cloning have no encoder
