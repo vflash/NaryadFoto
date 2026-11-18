@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
+#include <ucontext.h>  // регистры в момент сигнала (PC/LR) для разбора вылета
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -60,7 +62,33 @@ int fmt_hex(unsigned long long v, char * buf) {
     return n;
 }
 
-void crash_handler(int sig, siginfo_t * info, void *) {
+// карты памяти процесса, строки с подстрокой (например «libnaryadai»): зная базовый
+// адрес либы, на десктопе по PC/LR восстановим исходную строку через addr2line.
+// только read/write — безопасно из обработчика сигнала
+void dump_map_lines(int fd, const char * needle) {
+    int mf = open("/proc/self/maps", O_RDONLY);
+    if (mf < 0) return;
+    static char maps[128 * 1024];  // статик — не давим стек обработчика
+    long n = 0, r;
+    while (n < (long) sizeof(maps) && (r = read(mf, maps + n, sizeof(maps) - n)) > 0) n += r;
+    close(mf);
+    int nl = 0; while (needle[nl]) ++nl;
+    long i = 0;
+    while (i < n) {
+        long j = i; while (j < n && maps[j] != '\n') ++j;
+        long len = j - i;
+        bool hit = false;
+        for (long k = 0; !hit && k + nl <= len; ++k) {
+            bool eq = true;
+            for (int q = 0; q < nl; ++q) { if (maps[i + k + q] != needle[q]) { eq = false; break; } }
+            hit = eq;
+        }
+        if (hit) { (void)!write(fd, maps + i, len); (void)!write(fd, "\n", 1); }
+        i = j + 1;
+    }
+}
+
+void crash_handler(int sig, siginfo_t * info, void * uc_v) {
     if (g_journal_path[0]) {
         int fd = open(g_journal_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
         if (fd >= 0) {
@@ -74,7 +102,22 @@ void crash_handler(int sig, siginfo_t * info, void *) {
             char hex[24];
             int hn = fmt_hex((unsigned long long) (uintptr_t) info->si_addr, hex);
             (void)!write(fd, hex, hn);
-            static const char post[] = " (журнал выше — вплоть до точки вылета)\n";
+            // при сигнале 6 (abort) «адрес сбоя» — мусор из si_value; настоящую точку
+            // вылета дают PC (где процесс встал) и LR (кто вызвал abort — строка assert'а)
+            if (uc_v) {
+                auto * uc = static_cast<ucontext_t *>(uc_v);
+                static const char pcre[] = "точка остановки PC ";
+                (void)!write(fd, pcre, sizeof(pcre) - 1);
+                (void)!write(fd, hex, fmt_hex(uc->uc_mcontext.pc, hex));
+                static const char lre[] = "кто вызвал стоп (LR) ";
+                (void)!write(fd, lre, sizeof(lre) - 1);
+                (void)!write(fd, hex, fmt_hex(uc->uc_mcontext.regs[30], hex));
+                // базовый адрес нашей либы в памяти телефона — по нему вычтем смещение
+                static const char mape[] = "карта памяти движка:\n";
+                (void)!write(fd, mape, sizeof(mape) - 1);
+                dump_map_lines(fd, "libnaryadai");
+            }
+            static const char post[] = "(журнал выше — вплоть до точки вылета)\n";
             (void)!write(fd, post, sizeof(post) - 1);
             close(fd);
         }
@@ -419,6 +462,8 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
         delete e;
         return 0;
     }
+    // фазовые метки: при тихом вылете хвост журнала точно скажет, на каком шаге встал процесс
+    note_log("движок: веса модели в памяти — строим контекст llama");
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = 4096;
@@ -463,6 +508,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     // поджимается до нужного числа пикселей.
     mtp.image_max_tokens = 1024;
 
+    note_log("движок: контекст llama готов — старт загрузки mmproj");
     e->mctx = mtmd_init_from_file(mmproj.c_str(), e->model, mtp);
     if (!e->mctx) {
         LOGE("mtmd init failed: %s", mmproj.c_str());
@@ -475,6 +521,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
 
     e->dbatch = llama_batch_ext_init(e->lctx);
 
+    note_log("движок: mmproj загружен — движок полностью готов");
     LOGI("engine ready: n_ctx=%u n_threads=%d", cparams.n_ctx, (int) nThreads);
     return reinterpret_cast<jlong>(e);
 }
@@ -797,6 +844,25 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeSetPaths(JNIEnv * env, jobject /*thiz*/,
         for (int s : {SIGABRT, SIGBUS, SIGILL, SIGFPE}) {  // GGML_ASSERT -> abort -> SIGABRT
             sigaction(s, &sa, nullptr);
         }
+        // проверка ggml_assert падает в abort(), а её текст пишет только в stderr —
+        // на телефоне он никуда не доходит, и вылет выглядит «немаем»: сигнал 6 без
+        // единой строки. Ставим свой колбэк ggml: перед abort() сообщение (файл,
+        // строка, текст проверки) попадёт в журнал — вылет станет названным
+        ggml_set_abort_callback([](const char * msg) {
+            note_log(std::string("СБОЙ ПРОВЕРКИ ДВИЖКА: ") + msg);
+        });
+        // необработанное C++ исключение = terminate() -> abort(): без этой строки
+        // такой вылет тоже молчал бы (исключения llama.cpp обычно перехватывает
+        // сам, но сбойные места вне её ловушек теперь тоже видны в журнале)
+        std::set_terminate([] {
+            note_log("СБОЙ C++: необработанное исключение");
+            if (auto ep = std::current_exception()) {
+                try { std::rethrow_exception(ep); }
+                catch (const std::exception & ex) { note_log(std::string("СБОЙ C++ what(): ") + ex.what()); }
+                catch (...) {}
+            }
+            abort();
+        });
         note_log("=== запуск приложения: журнал движка дублируется на диск ===");
     });
 }
