@@ -1,5 +1,6 @@
 package ru.zavod.naryadfoto.ui.screens
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -45,11 +46,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -366,24 +370,34 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
     }
 
     if (aiStage == "result" && aiPhoto != null) {
+        val clipboard = LocalClipboardManager.current
+        val context = LocalContext.current
+        var copied by remember(aiText) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { aiStage = "idle" },
             title = { Text("Результат распознавания") },
             text = {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // служебная строка замеров — первой: её видно без прокрутки,
+                    // а кнопка копирует её вместе с версией APK одним движением
+                    graph.ai.lastStats?.let { stats ->
+                        Text(
+                            stats,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = {
+                            clipboard.setText(
+                                AnnotatedString("$stats\n${appBuildLabel(context)}"),
+                            )
+                            copied = true
+                        }) { Text(if (copied) "Скопировано ✓" else "Скопировать замеры") }
+                    }
                     Text(
                         aiText,
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.verticalScroll(rememberScrollState()),
                     )
-                    // служебная строка замеров: куда ушли секунды и сколько токенов
-                    graph.ai.lastStats?.let {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
                 }
             },
             confirmButton = {
@@ -398,11 +412,22 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
     }
 
     if (aiStage == "msg" && aiMsg != null) {
+        val clipboard = LocalClipboardManager.current
+        val context = LocalContext.current
+        var copiedMsg by remember(aiMsg) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { aiStage = "idle" },
             title = { Text("ИИ") },
             text = { Text(aiMsg!!) },
             confirmButton = { TextButton(onClick = { aiStage = "idle" }) { Text("Понятно") } },
+            // в этом окне бывают замеры после отмены — пусть копируются так же,
+            // мерить скорость можно, не дожидаясь конца распознавания
+            dismissButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString("${aiMsg!!}\n${appBuildLabel(context)}"))
+                    copiedMsg = true
+                }) { Text(if (copiedMsg) "Скопировано ✓" else "Скопировать") }
+            },
         )
     }
 }
@@ -652,3 +677,14 @@ private fun ZoomablePhoto(
         )
     }
 }
+
+/** Версия и номер сборки APK — для надписей и для копируемой строки замеров. */
+private fun appBuildLabel(context: Context): String =
+    try {
+        val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+        @Suppress("DEPRECATION")
+        val vc = pi.versionCode
+        "APK ${pi.versionName}, сборка $vc"
+    } catch (_: Exception) {
+        "APK: версия неизвестна"
+    }
