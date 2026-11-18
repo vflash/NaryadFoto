@@ -12,3 +12,4 @@ gradlew text eol=lf
 *.webp binary
 *.apk binary
 *.gguf binary
+*.patch text eol=lf

@@ -87,6 +87,12 @@ class AiEngine(private val appContext: Context) {
         // только при инициализации контекста, per-call меняется сжатием фото).
         const val IMAGE_TOKENS_SHEET = 512
         const val IMAGE_TOKENS_RESULT = 512
+
+        // точные размеры официальных файлов — по ним файл признаётся целым; прежние
+        // пороги «>100 МБ» и «>20 МБ» пропускали и оборванные потоки, и чужие версии
+        // (телефон три сборки грузил f16 mmproj вместо q8_0 — отсюда тормоз кодировщика)
+        const val MODEL_BYTES = 1_049_615_648L
+        const val MMPROJ_BYTES = 203_031_872L
     }
 
     private val aiDir = File(appContext.filesDir, "ai").apply { mkdirs() }
@@ -105,22 +111,32 @@ class AiEngine(private val appContext: Context) {
             File(mmprojFile.path + ".download").delete()
             runCatching { marker.writeText("qad2") }
         }
+        // отдельная одноразовая чистка mmproj: модель на телефоне целая (её проверил
+        // маркер qad2), а mmproj остался старый f16 из ранних сборок — он проходил
+        // готовность по порогу 20 МБ. Сбрасываем только mmproj; 1 ГБ модели не трогаем.
+        val mmMarker = File(aiDir, "mmproj.ver")
+        if (runCatching { mmMarker.readText().trim() }.getOrNull() != "q8v1") {
+            mmprojFile.delete()
+            File(mmprojFile.path + ".download").delete()
+            File(mmprojFile.path + ".len").delete()
+            runCatching { mmMarker.writeText("q8v1") }
+        }
     }
 
     private var handle = 0L
 
     /**
-     * Файл готов, если он минимально правдоподобен и (для скачанных приложением)
-     * его размер ровно такой, сколько обещал сервер — иначе это оборванный поток.
+     * Файл готов только при размере ровно как у официального файла — иначе это
+     * оборванный поток или чужая версия. Для скачанных приложением размер сверяется
+     * и с обещанным сервером (.len).
      */
-    private fun readyWithLen(f: File, minBytes: Long): Boolean {
-        val n = f.length()
-        if (n < minBytes) return false
+    private fun readyExact(f: File, bytes: Long): Boolean {
+        if (f.length() != bytes) return false
         val want = runCatching { File(f.absolutePath + ".len").readText().trim().toLongOrNull() }.getOrNull()
-        return want == null || want == n
+        return want == null || want == bytes
     }
-    fun modelFileReady(): Boolean = readyWithLen(modelFile, 100L * 1024 * 1024)
-    fun mmprojFileReady(): Boolean = readyWithLen(mmprojFile, 20L * 1024 * 1024)
+    fun modelFileReady(): Boolean = readyExact(modelFile, MODEL_BYTES)
+    fun mmprojFileReady(): Boolean = readyExact(mmprojFile, MMPROJ_BYTES)
     fun modelReady(): Boolean = modelFileReady() && mmprojFileReady()
     fun coreOk(): Boolean = LIB_OK && ABI_OK && SIMD_OK
     fun isLoaded(): Boolean = handle != 0L

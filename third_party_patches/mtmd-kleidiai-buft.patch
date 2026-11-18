@@ -1,0 +1,36 @@
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 9669afc..a4909d8 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -9,6 +9,11 @@
+ 
+ #include "llama.h"
+ #include "../src/llama-ext.h"
++// патч NaryadFoto (third_party_patches/mtmd-kleidiai-buft.patch) — зачем: ниже выбираем
++// ускоренный буфер KleidiAI для весов кодировщика снимка; его getter объявлен только
++// во внутреннем заголовке ggml-cpu, публичных заголовков ggml для него не хватает.
++#include "ggml-cpu.h"
++#include "../../ggml/src/ggml-cpu/kleidiai/kleidiai.h"
+ 
+ // fix problem with std::min and std::max
+ #if defined(_WIN32)
+@@ -729,6 +734,19 @@ struct mtmd_context {
+         ggml_backend_buffer_type_t buft = device
+             ? ggml_backend_dev_buffer_type(device)
+             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
++        // патч NaryadFoto (third_party_patches/mtmd-kleidiai-buft.patch) — зачем: без него
++        // веса кодировщика снимка грузятся в обычный CPU-буфер и MUL_MAT'ы кодировщика
++        // считаются медленным общим путём (~3 GFLOPS: 71.8 с из 71.9 с всего снимка на
++        // замере сборки 13). KleidiAI-буфер переупаковывает квантованные веса под I8MM-ядра
++        // — тот же механизм уже ускоряет основную модель. Форматы без ядра (f16-свёртки
++        // patch_embd у lfm3vl) принимает парный патч в kleidiai.cpp: он кладёт их «как есть»,
++        // иначе загрузка падала в GGML_ASSERT (так крашилась сборка 8).
++        if (buft == ggml_backend_cpu_buffer_type()) {
++            ggml_backend_buffer_type_t kbuft = ggml_backend_cpu_kleidiai_buffer_type();
++            if (kbuft) {
++                buft = kbuft;
++            }
++        }
+         models = mtmd_model_load(mmproj_fname, model_params, buft);
+ 
+         // soprano and pocket-tts without voice cloning have no encoder

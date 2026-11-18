@@ -1,0 +1,45 @@
+diff --git a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
+index 57a4a56..1201a7e 100644
+--- a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
++++ b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
+@@ -1493,9 +1493,20 @@ class tensor_traits : public ggml::cpu::tensor_traits {
+ 
+ public:
+     int repack(struct ggml_tensor * tensor, const void * data, size_t data_size) {
+-        GGML_ASSERT(tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q4_K ||
+-                    tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_Q6_K ||
+-                    tensor->type == GGML_TYPE_F32);
++        // патч NaryadFoto (third_party_patches/kleidiai-unpacked-fallback.patch) — зачем:
++        // в KleidiAI-буфер теперь грузится и mmproj (патч mtmd-kleidiai-buft), а в нём есть
++        // веса форматов без ядра — у lfm3vl это две f16-свёртки v.patch_embd.weight.
++        // прежний assert ронял приложение при загрузке модели (именно так крашилась сборка 8).
++        // get_alloc_size ниже резервирует под такую вес ровно ggml_nbytes, поэтому пишем её
++        // «как есть»: умножения с ней считает общий путь ggml-cpu, а ускоряются q8_0/q4_0/q4_k.
++        if (tensor->type != GGML_TYPE_Q4_0 && tensor->type != GGML_TYPE_Q4_K &&
++            tensor->type != GGML_TYPE_Q8_0 && tensor->type != GGML_TYPE_Q6_K &&
++            tensor->type != GGML_TYPE_F32) {
++            GGML_LOG_INFO("kleidiai: weight %s (%s) has no kernel, kept unpacked\n",
++                          tensor->name, ggml_type_name(tensor->type));
++            memcpy(tensor->data, data, data_size);
++            return 0;
++        }
+         const size_t n = tensor->ne[1];
+         const size_t k = tensor->ne[0];
+ 
+@@ -1858,6 +1869,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
+         if (op->op == GGML_OP_MUL_MAT) {
+             if (op->src[0]->buffer && op->src[0]->buffer->buft->context == this) {
++                // патч NaryadFoto (third_party_patches/kleidiai-unpacked-fallback.patch) — зачем:
++                // веса «как есть» (f16 из mmproj, см. repack выше) лежат в этом же буфере, но
++                // init_tensor выдаёт всем им единые черты; compute_forward_qx падает с ними в
++                // GGML_ASSERT ещё до проверки заголовка упаковки. nullptr = отказ KleidiAI,
++                // мультипликацию посчитает общий ggml-cpu путь (он такие веса видит корректно).
++                if (op->src[0]->type != GGML_TYPE_Q4_0 && op->src[0]->type != GGML_TYPE_Q4_K &&
++                    op->src[0]->type != GGML_TYPE_Q8_0 && op->src[0]->type != GGML_TYPE_Q6_K &&
++                    op->src[0]->type != GGML_TYPE_F32) {
++                    return nullptr;
++                }
+                 return (ggml::cpu::tensor_traits *) op->src[0]->extra;
+             } else {
+                 // KleidiAI only has kernels for Q4_0, Q4_K, Q8_0 and Q6_K. For a quantized weight of any
