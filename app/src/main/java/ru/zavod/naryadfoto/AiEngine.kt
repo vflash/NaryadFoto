@@ -51,6 +51,12 @@ class AiEngine(private val appContext: Context) {
         const val MODEL_URL_MIRROR = "https://hf-mirror.com/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-QAD-Q4_0.gguf"
         const val MMPROJ_URL = "https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/mmproj-LFM3-VL-2B-Q8_0.gguf"
         const val MMPROJ_URL_MIRROR = "https://hf-mirror.com/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/mmproj-LFM3-VL-2B-Q8_0.gguf"
+        // Ящик журнала на станке разработчика (туннель aica.ooko.pro): доступ —
+        // путевой токен в URL, без логинов/cookies; его же читает tools/filebox.py
+        // на ПК из этой строки, поэтому токен меняется только здесь. Наружу ходит
+        // только журнал движка — фото и тексты нарядов с телефона не уходят.
+        private const val AICA_TOKEN = "REDACTED-AICA-TOKEN"
+        private const val AICA_UPLOAD_URL = "https://aica.ooko.pro/$AICA_TOKEN/upload"
 
         const val PROMPT_SHEET =
             "Это скан страницы производственного наряда-допуска. Кратко расскажи по-русски: " +
@@ -439,6 +445,38 @@ class AiEngine(private val appContext: Context) {
         }
     } catch (e: Exception) {
         "Не удалось сохранить журнал: ${e.message}"
+    }
+
+    /** Выгружает весь журнал движка в ящик на ПК разработчика (туннель aica,
+     * путь с токеном). Только по явной кнопке; разрешение INTERNET уже есть —
+     * скачивание модели (§7 SPEC). За окно — журнал движка, ни фото, ни тексты
+     * нарядов. Ответ — понятная строка для кнопки. */
+    suspend fun uploadEngineLog(): String = withContext(Dispatchers.IO) {
+        try {
+            val bytes = engineLogBody(Int.MAX_VALUE).toByteArray()
+            val name = "naryadfoto-zhurnal-" +
+                java.text.SimpleDateFormat("dd-MM-yyyy_HHmmss", java.util.Locale.US).format(java.util.Date()) + ".txt"
+            val boundary = "nrf-" + java.util.UUID.randomUUID().toString().replace("-", "")
+            val conn = URL(AICA_UPLOAD_URL).openConnection() as HttpURLConnection
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 60_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            conn.outputStream.use { os ->
+                os.write(("--$boundary\r\nContent-Disposition: form-data; name=\"report\"; " +
+                    "filename=\"$name\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+                    .toByteArray(java.nio.charset.StandardCharsets.US_ASCII))
+                os.write(bytes)
+                os.write("\r\n--$boundary--\r\n".toByteArray(java.nio.charset.StandardCharsets.US_ASCII))
+            }
+            when (val code = conn.responseCode) {
+                200 -> "Журнал отправлен в ящик на ПК ✓"
+                404 -> "ящик не узнал путь — токен в сборке и на ПК должны совпадать"
+                else -> "ящик ответил кодом $code — запасной путь: файл из «Загрузок»"
+            }
+        } catch (e: Exception) {
+            "отправка не вышла: ${e.message ?: e.javaClass.simpleName} — запасной путь: файл из «Загрузок»"
+        }
     }
 
     external fun nativeInit(modelPath: String, mmprojPath: String, nThreads: Int): Long

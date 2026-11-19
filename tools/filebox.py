@@ -4,12 +4,18 @@
 
 Зачем: раздача интернета вокруг нестабильна (catbox лежит, tmpfiles режется
 Cloudflare), а тестовый цикл «APK на телефон → журнал с телефона» нужен каждый
-день. Сервис слушает 127.0.0.1:3000, наружу выводится туннелем aica-tunnel
-(ssh-aica → aica.ooko.pro:80). Со страницы телефона можно:
+день. Сервис слушает 127.0.0.1:3000 и [::1]:3000, наружу выводится туннелем
+aica-tunnel (ssh-aica → aica.ooko.pro, http и https). Со страницы телефона
+можно:
 
   • скачать APK (и любой файл из tmp_build/);
   • отправить обратно журнал: форма «Выбрать файл» → «Отправить отчёт»,
     файл попадёт в tmp_build/inbox/ на этом ПК.
+
+Доступ наружу закрыт путь-токеном: все адреса выглядят как
+https://aica.ooko.pro/<Токен>/... ; без токена — обычный 404 без подсказок.
+Единственный источник токена — AICA_TOKEN в AiEngine.kt (чтобы сборка приложения
+и ящик на ПК не разъезжались); /ping открыт — это только здоровье.
 
 Запуск:  python tools/filebox.py [порт]      (по умолчанию 3000)
 Останов: Ctrl+C (или завершение фоновой задачи агента).
@@ -40,6 +46,25 @@ CT_BY_EXT = {
     ".json": "application/json; charset=utf-8",
 }
 
+# путь-пароль: единственный источник — AICA_TOKEN в исходнике приложения,
+# чтобы сборка на телефоне и ящик на ПК всегда говорили одним токеном
+def load_token() -> str:
+    src = os.path.join(ROOT, "app", "src", "main", "java", "ru", "zavod",
+                       "naryadfoto", "AiEngine.kt")
+    m = None
+    try:
+        with open(src, encoding="utf-8") as fh:
+            m = re.search(r'AICA_TOKEN\s*=\s*"([^"]+)"', fh.read())
+    except OSError:
+        pass
+    if not m:
+        sys.exit("не найден AICA_TOKEN в app/src/main/java/ru/zavod/naryadfoto/AiEngine.kt "
+                 "— без токена ящик наружу не открываем")
+    return m.group(1)
+
+
+TOKEN = load_token()
+
 
 def human(n: int) -> str:
     for unit in ("Б", "КБ", "МБ", "ГБ"):
@@ -59,23 +84,35 @@ def safe_name(raw: str) -> str:
 class Box(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def gate(self):
+        """Срезает путь-префикс с токеном; чужой/без токена путь = None (404 без
+        подсказок — чтобы сканер не понимал, что тут вообще что-то есть)."""
+        p = self.path.split("?", 1)[0]
+        pre = "/" + TOKEN + "/"
+        return p[len(pre) - 1:] if p.startswith(pre) else None
+
     # ---------- отдача ----------
 
     def do_GET(self):
-        if self.path == "/" or self.path.startswith("/?"):
-            self.page()
-        elif self.path.startswith("/f/"):
-            self.give(self.path[3:])
-        elif self.path == "/ping":
+        if self.path.split("?", 1)[0] == "/ping":  # здоровье оставляем открытым
             self.send(200, "text/plain; charset=utf-8", b"pong\n")
+            return
+        p = self.gate()
+        if p is None:
+            self.send(404, "text/plain; charset=utf-8", "нет такой страницы\n".encode())
+        elif p in ("/", ""):
+            self.page()
+        elif p.startswith("/f/"):
+            self.give(p[3:])
         else:
             self.send(404, "text/plain; charset=utf-8", "нет такой страницы\n".encode())
 
     def do_HEAD(self):
         # заголовки скачивания полезны проверкам («жив ли сборка N») и загрузчикам;
         # тело по HEAD не шлётся — только заголовки
-        if self.path.startswith("/f/"):
-            name = safe_name(self.path[3:])
+        p = self.gate()
+        if p is not None and p.startswith("/f/"):
+            name = safe_name(p[3:])
             path = os.path.join(DL_DIR, name)
             if os.path.isfile(path):
                 self.send_response(200)
@@ -101,7 +138,7 @@ class Box(BaseHTTPRequestHandler):
         for f in names:
             st = os.stat(os.path.join(DL_DIR, f))
             rows.append(
-                f'<li><a href="/f/{f}">{html.escape(f)}</a> — {human(st.st_size)}, '
+                f'<li><a href="/{TOKEN}/f/{f}">{html.escape(f)}</a> — {human(st.st_size)}, '
                 f"{time.strftime('%d.%m %H:%M', time.localtime(st.st_mtime))}</li>"
             )
         inbox = []
@@ -122,7 +159,7 @@ button{{padding:.6em 1.2em;font-size:1em}}</style></head><body>
 Скачивание APK — списком ниже; отчёт (журнал) — формой вниз.</p>
 <h3>Скачать (tmp_build)</h3><ul>{''.join(rows) or '<li>пусто</li>'}</ul>
 <h3>Отправить отчёт с телефона</h3>
-<form method="post" action="/upload" enctype="multipart/form-data">
+<form method="post" action="/{TOKEN}/upload" enctype="multipart/form-data">
 <input type="file" name="отчёт" multiple accept=".txt,.log,.json"><br>
 <button type="submit">Отправить отчёт</button>
 </form>
@@ -144,7 +181,7 @@ button{{padding:.6em 1.2em;font-size:1em}}</style></head><body>
     # ---------- приём ----------
 
     def do_POST(self):
-        if self.path != "/upload":
+        if self.gate() != "/upload":
             self.send(404, "text/plain; charset=utf-8", "нет такой страницы\n".encode())
             return
         clen = int(self.headers.get("Content-Length") or 0)
@@ -214,7 +251,7 @@ def main():
     srv4 = ThreadingHTTPServer(("127.0.0.1", port), Box)
     srv6 = BoxV6(("::1", port), Box)
     threading.Thread(target=srv6.serve_forever, daemon=True).start()
-    print(f"ящик: http://127.0.0.1:{port}/ и http://[::1]:{port}/  "
+    print(f"ящик: http://127.0.0.1:{port}/{TOKEN}/  наружу: https://aica.ooko.pro/{TOKEN}/  "
           f"скачивание={DL_DIR}  приём={INBOX}", flush=True)
     srv4.serve_forever()
 

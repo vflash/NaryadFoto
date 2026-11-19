@@ -423,6 +423,14 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                             context, graph.ai.saveEngineLogFile(), android.widget.Toast.LENGTH_LONG,
                         ).show()
                     }) { Text("Сохранить журнал в файл") }
+                    TextButton(onClick = {
+                        android.widget.Toast.makeText(context, "отправляю журнал…", android.widget.Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            android.widget.Toast.makeText(
+                                context, graph.ai.uploadEngineLog(), android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }) { Text("Отправить журнал в ящик") }
                 }
             },
             confirmButton = {
@@ -460,6 +468,14 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                             context, graph.ai.saveEngineLogFile(), android.widget.Toast.LENGTH_LONG,
                         ).show()
                     }) { Text("Сохранить журнал в файл") }
+                    TextButton(onClick = {
+                        android.widget.Toast.makeText(context, "отправляю журнал…", android.widget.Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            android.widget.Toast.makeText(
+                                context, graph.ai.uploadEngineLog(), android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }) { Text("Отправить журнал в ящик") }
                 }
             },
             confirmButton = { TextButton(onClick = { aiStage = "idle" }) { Text("Понятно") } },
