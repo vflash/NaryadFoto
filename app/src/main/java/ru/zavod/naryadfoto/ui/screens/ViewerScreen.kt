@@ -130,12 +130,13 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
     // запуск распознавания с запросом и режимом, выбранными в диалоге
     // (пустой запрос — дефолт по виду фото; full — «подробно»: полный снимок,
     // большой потолок ответа и промпт на полный текст)
-    fun startRecognize(p: Photo, promptChosen: String, full: Boolean, strips: Boolean) {
+    fun startRecognize(p: Photo, promptChosen: String, full: Boolean) {
         val isResult = p.kind == PhotoKind.RESULT
-        // «полоски» (сборка 35) — только для листов в подробном режиме: прибор
-        // снимают крупно, дробить нечего, а лист с мелкой шапкой (номер, даты)
-        // целому кадру как раз не хватает разрешения (жалоба 19–20.11)
-        val useStrips = strips && full && !isResult
+        // «полоски» (сборки 35–36) — включаются САМИ для листов в подробном режиме:
+        // мелкая шапка (номер, даты) целому кадру не достаётся по разрешению
+        // (жалоба 19–20.11), а выбор переключателем пользователь отверг —
+        // «если потом пользователю нужно это указывать, такой подход не подходит»
+        val useStrips = full && !isResult
         val defaultPrompt = when {
             full && isResult -> AiEngine.PROMPT_RESULT_FULL
             full -> AiEngine.PROMPT_SHEET_FULL
@@ -315,9 +316,9 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             graph = graph,
             photo = p,
             onDismiss = { aiPromptPhoto = null },
-            onStart = { chosen, fullMode, stripsMode ->
+            onStart = { chosen, fullMode ->
                 aiPromptPhoto = null
-                startRecognize(p, chosen, fullMode, stripsMode)
+                startRecognize(p, chosen, fullMode)
             },
         )
     }
@@ -556,18 +557,15 @@ private fun AiPromptDialog(
     graph: AppGraph,
     photo: Photo,
     onDismiss: () -> Unit,
-    onStart: (String, Boolean, Boolean) -> Unit,
+    onStart: (String, Boolean) -> Unit,
 ) {
     val isResult = photo.kind == PhotoKind.RESULT
     val defaultShort = if (isResult) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
     val defaultFull = if (isResult) AiEngine.PROMPT_RESULT_FULL else AiEngine.PROMPT_SHEET_FULL
     val builtin = if (isResult) AiEngine.RESULT_PRESETS else AiEngine.SHEET_PRESETS
-    // режим: выключен — прежний быстрый «кратко», включён — полный ответ как на ПК
+    // режим: выключен — прежний быстрый «кратко», включён — полный ответ как на ПК;
+    // «полоски» (сборка 36) для листов включаются сами, отдельного переключателя нет
     var full by remember(photo.id) { mutableStateOf(false) }
-    // «полоски» (сборка 35): лист режется на горизонтальные полосы — мелкая шапка
-    // (номер, даты) распознаётся там, где целый кадр её терял; только в подробном
-    // режиме и только для листов, поэтому состояние живёт рядом с full
-    var strips by remember(photo.id) { mutableStateOf(false) }
     var text by remember(photo.id) { mutableStateOf(defaultShort) }
     var savedList by remember(photo.id) { mutableStateOf(emptyList<AiPrompt>()) }
     var historyList by remember(photo.id) { mutableStateOf(emptyList<AiPrompt>()) }
@@ -613,30 +611,8 @@ private fun AiPromptDialog(
                                 defaultFull -> if (!on) text = defaultShort
                             }
                             full = on
-                            if (!on) strips = false // полоски живут только в подробном
                         },
                     )
-                }
-                if (full && !isResult) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Полосками — чище мелкий текст", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "Лист режется на 4 горизонтальные полосы, каждая читается " +
-                                    "отдельно: номер, дата и мелкие строки распознаются там, " +
-                                    "где целый кадр их терял. Плюс минута к времени",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        Switch(
-                            checked = strips,
-                            onCheckedChange = { strips = it },
-                        )
-                    }
                 }
                 OutlinedTextField(
                     value = text,
@@ -686,7 +662,7 @@ private fun AiPromptDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onStart(text, full, strips) }) { Text("Распознать") } },
+        confirmButton = { TextButton(onClick = { onStart(text, full) }) { Text("Распознать") } },
         dismissButton = {
             TextButton(onClick = {
                 scope.launch {

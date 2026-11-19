@@ -15,7 +15,7 @@ android {
         minSdk = 26
         targetSdk = 35
         // номер сборки поднимаем на каждом новом APK — он виден на экране «ИИ-модель»
-        versionCode = 35
+        versionCode = 36
         versionName = "1.0"
         // ИИ-библиотека (llama.cpp) собрана только под 64-бит ARM — это современные телефоны
         ndk {
