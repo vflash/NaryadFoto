@@ -241,11 +241,8 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xCCFFFFFF),
                     )
-                    Text(
-                        "Щипок — приблизить, двойной тап — зум, палец — двигать, долгое нажатие — описание",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0x88FFFFFF),
-                    )
+                    // подсказка про щипок/тап убрана в сборке 34: жалоба 20.11 —
+                    // «это и так все знают», съедает место под фото
                 }
             }
         }

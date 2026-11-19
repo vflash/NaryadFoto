@@ -335,9 +335,15 @@ class AiEngine(private val appContext: Context) {
             initError = "файлы модели ещё не скачаны на телефон"
             return@withContext false
         }
-        // лишние потоки на big.LITTLE попадают на слабые ядра и тормозят барьеры
-        // между слоями; на эталонном телефоне (Snapdragon 8+ Gen 1) быстрых ядер 4
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        // Эксперимент сборки 34: потолок потоков 4→8. Прежний потолок выводился
+        // с эталонного Snapdragon 8+ Gen 1, где кроме 4 быстрых ядер есть кластер
+        // слабых A510 — лишние потоки попадали на них и тормозили барьеры слоёв.
+        // Рабочий телефон — 8 Elite: все 8 ядер производительные Oryon
+        // (два 4.32 + шесть 3.53 ГГц), кластера «слабых» нет вовсе; а кодировщик
+        // снимка (43 с из 79, FA tiled-NEON) и предзаполнение — чистый
+        // вычислительный batch, он должен масштабиться почти до 2×. Если генерация
+        // просядет — разделим: decode 4, batch 8. Журнал различит прогоны по «нитей=8».
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
         handle = nativeInit(modelFile.absolutePath, mmprojFile.absolutePath, threads)
         initError = if (handle == 0L) runCatching { nativeInitError() }.getOrNull() else null
         handle != 0L
