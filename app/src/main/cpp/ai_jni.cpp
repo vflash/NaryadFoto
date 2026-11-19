@@ -669,7 +669,20 @@ mtmd_bitmap * downscale_bitmap(const mtmd_bitmap * src, int max_tokens) {
             d[2] = (unsigned char) (b / n + 0.5);
         }
     }
-    return mtmd_bitmap_init(w, h, dst.data());
+        return mtmd_bitmap_init(w, h, dst.data());
+}
+
+// нарезка горизонтальной полосы [y0, y0+h) без изменения масштаба — режим
+// «полоски» (сборка 35). Каждая полоса потом уходит в модель отдельной
+// картинкой того же запроса: attention vision-кодировщика считается
+// квадратично ВНУТРИ каждой картинки, поэтому несколько полос одной площади
+// заметно дешевле одного целого кадра, а разрешение на строку текста выше.
+mtmd_bitmap * crop_strip(const mtmd_bitmap * src, uint32_t y0, uint32_t h) {
+    const uint32_t nx = mtmd_bitmap_get_nx(src);
+    const unsigned char * s = mtmd_bitmap_get_data(src);
+    std::vector<unsigned char> dst((size_t) nx * h * 3);
+    std::memcpy(dst.data(), s + (size_t) y0 * nx * 3, (size_t) nx * h * 3);
+    return mtmd_bitmap_init(nx, h, dst.data());
 }
 
 std::string jstring_to_utf8(JNIEnv * env, jstring s) {
@@ -840,7 +853,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     // НАРЯДФОТО (сборка 33): vision-кодировщик снова с Flash Attention по умолчанию (AUTO →
     // ENABLED). Эксперимент сборки 32 (DISABLED) ПРОВАЛЕН: обычный путь MUL_MAT→Softmax→MUL_MAT
     // оказался МЕДЛЕННЕЕ FA — кодировщик 43→61 с при 432 токенах и 153→229 с при 910
-    // (журнал 19.11 23:30). FA по-прежнему медленный (0.09 GFLOPS) — копать микрокерна,
+    // (журнал 19.11 23:30). FA по-прежнему медленный: по журналу 20.11 это tiled-NEON
+    // путь на 1728 патчах (FA-DBG N=1728, neon=1 tiled=1) ≈ 5 GFLOPS — лишь ~20% пика
+    // NEON (прежняя оценка 0.09 GFLOPS была моя ошибка в N: патчей не 432, а 1728);
+    // копать микрокерна,
     // патч mtmd-vision-fa-keep-f32-kv снова в деле.
     mtp.print_timings = false;
     mtp.n_threads = nThreads;
@@ -892,7 +908,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
 JNIEXPORT jbyteArray JNICALL
 Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         JNIEnv * env, jobject /*thiz*/, jlong handle, jstring imagePath, jstring prompt,
-        jint nPredict, jint imageMaxTokens) {
+        jint nPredict, jint imageMaxTokens, jint nStrips) {
 
     auto * e = reinterpret_cast<Engine *>(handle);
     if (!e || !e->lctx || !e->mctx) return nullptr;
@@ -922,8 +938,15 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
     e->prof_nodes_total = 0;
     e->prof_ms.clear();
     e->prof_nodes.clear();
+    // «полоски» (сборка 35): число горизонтальных полос, в которые режется лист;
+    // 1 — прежний одиночный снимок. Строка старта различает режимы в журнале.
+    int nStripsC = nStrips;
+    if (nStripsC < 1) nStripsC = 1;
+    if (nStripsC > 6) nStripsC = 6;
     const long long t_all0 = now_ms();
-    note_log("распознавание: старт (приковка ядер выполнена)");
+    char sstart[80];
+    snprintf(sstart, sizeof sstart, "распознавание: старт (приковка ядер выполнена, полосок=%d)", nStripsC);
+    note_log(sstart);
 
     // эта нить тоже участвует в расчётах (главная в пуле ggml) — приковуем и её:
     // корутина Kotlin могла попасть на другой поток пула с обычной маскировкой
@@ -950,9 +973,39 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
             break;
         }
         // прижимаем снимок к лимиту этого типа фото: кодировщик — почти всё
-        // время этапа «Обрабатываем снимок», и его работа растёт с числом токенов
-        mtmd_bitmap * scaled = downscale_bitmap(media.bitmap, imgTok);
-        const mtmd_bitmap * useBitmap = scaled ? scaled : media.bitmap;
+        // время этапа «Обрабатываем снимок», и его работа растёт с числом токенов.
+        // «Полоски» (сборка 35): лист на N горизонтальных полос с перекрытием
+        // ~1/8 полосы, каждая прижимается к imgTok и идёт в модель отдельной
+        // картинкой одного запроса (жалоба 19–20.11: «номер» не читается даже
+        // подробно — целому кадру не хватает разрешения, а kv-квадратика внутри
+        // полос в разы меньше, чем у одного большого кадра той же площади).
+        std::vector<mtmd_bitmap *> owned;   // всё созданное здесь, освобождаем ниже
+        std::vector<const mtmd_bitmap *> used;
+        const uint32_t ny_all = mtmd_bitmap_get_ny(media.bitmap);
+        if (nStripsC > 1 && ny_all >= 256) {
+            const uint32_t base = ny_all / nStripsC;
+            const uint32_t ov = base / 8;              // перекрытие соседних полос
+            const uint32_t sh = base + ov;             // высота полосы
+            const uint32_t last = ny_all - sh;         // старт последней: низ впритык
+            char snote[96];
+            snprintf(snote, sizeof snote, "распознавание: полосок=%d, полоса %u px из %u (перекрытие %u)",
+                     nStripsC, sh, ny_all, ov);
+            note_log(snote);
+            for (int i = 0; i < nStripsC; i++) {
+                const uint32_t y0 = (last * (uint32_t) i) / (uint32_t) (nStripsC - 1);
+                mtmd_bitmap * strip = crop_strip(media.bitmap, y0, sh);
+                owned.push_back(strip);
+                mtmd_bitmap * scaled = downscale_bitmap(strip, imgTok);
+                if (scaled) owned.push_back(scaled);
+                used.push_back(scaled ? scaled : strip);
+            }
+        } else {
+            if (nStripsC > 1) note_log("распознавание: снимок слишком низкий для полос — один кадр");
+            mtmd_bitmap * scaled = downscale_bitmap(media.bitmap, imgTok);
+            if (scaled) owned.push_back(scaled);
+            used.push_back(scaled ? scaled : media.bitmap);
+        }
+        const size_t n_img_chunks = used.size(); // для прикидки прогресса кодировщика
 
         // 2) промпт собираем вручную — ровно по формату thinking-off, проверенному
         // на ПК (tmp_llamaprobe/full_prompt_thinkoff.txt). Чат-шаблон GGUF включает
@@ -965,20 +1018,35 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         std::string pre  = std::string("<|startoftext|><|im_start|>user\n") + mtmd_default_marker() + "\n";
         std::string post = promptStr + "<|im_end|>\n<|im_start|>assistant\n<think></think>";
 
+        // одна картинка — прежняя проверенная форма (маркер в тексте);
+        // несколько — каноническая из mtmd-cli (eval_message): текст между
+        // картинками без маркеров, медиа-маркер вставляет сам add_media перед
+        // каждой bitmap-частью
+        if (n_img_chunks > 1) pre = std::string("<|startoftext|><|im_start|>user\n");
+        std::string nl = "\n";
+
         mtmd_input_text t0{ pre.data(), pre.size(), false, true };
+        mtmd_input_text tnl{ nl.data(), nl.size(), false, true };
         mtmd_input_text t1{ post.data(), post.size(), false, true };
-        const mtmd_input_part parts[3] = { { &t0, nullptr }, { nullptr, useBitmap }, { &t1, nullptr } };
-        const mtmd_input_part * parts_ptr[3] = { &parts[0], &parts[1], &parts[2] };
+        std::vector<mtmd_input_part> parts;
+        for (size_t i = 0; i < n_img_chunks; i++) {
+            parts.push_back({ i == 0 ? &t0 : &tnl, nullptr });
+            parts.push_back({ nullptr, used[i] });
+        }
+        parts.push_back({ &t1, nullptr });
+        std::vector<const mtmd_input_part *> parts_ptr;
+        for (auto & p : parts) parts_ptr.push_back(&p);
 
         // 3) новая последовательность: чистим KV, токенизируем, прогоняем промпт
         llama_memory_clear(llama_get_memory(e->lctx), true);
 
         mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-        int32_t res = mtmd_tokenize_from_parts(e->mctx, chunks, parts_ptr, 3, /*add_special*/ true);
+        int32_t res = mtmd_tokenize_from_parts(e->mctx, chunks, parts_ptr.data(),
+                                               parts_ptr.size(), /*add_special*/ true);
         // снимок нужен только токенизатору (готовит визуальные токены); выгружаем
         // до долгого encode — меньше пик ОЗУ, дальше живут только chunks
         mtmd_bitmap_free(media.bitmap);
-        if (scaled) mtmd_bitmap_free(scaled);
+        for (mtmd_bitmap * b : owned) mtmd_bitmap_free(b);
         if (res != 0) {
             LOGE("mtmd_tokenize_from_parts failed: %d", res);
             e->last_error = "сбой разбиения текста и картинки (код " + std::to_string(res) + ")";
@@ -1058,7 +1126,9 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         note_log(encnote);
         // профиль кодировщика в журнал: топ-5 типов узлов по времени — по нему
         // видно, какой операцией на этом телефоне мерзнет vision-граф
-        e->enc_nodes_last = e->prof_nodes_total;
+        // для прогресса («% обработки снимка») нужен объём графа ОДНОЙ картинки:
+        // в режиме полос prof_nodes_total — сумма по всем чанкам снимка
+        e->enc_nodes_last = (int) (e->prof_nodes_total / std::max<size_t>(1, n_img_chunks));
         if (enc_ms > 0 && !e->prof_ms.empty()) {
             std::vector<std::pair<std::string, long long>> top(e->prof_ms.begin(), e->prof_ms.end());
             std::sort(top.begin(), top.end(),

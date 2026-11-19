@@ -130,15 +130,22 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
     // запуск распознавания с запросом и режимом, выбранными в диалоге
     // (пустой запрос — дефолт по виду фото; full — «подробно»: полный снимок,
     // большой потолок ответа и промпт на полный текст)
-    fun startRecognize(p: Photo, promptChosen: String, full: Boolean) {
+    fun startRecognize(p: Photo, promptChosen: String, full: Boolean, strips: Boolean) {
         val isResult = p.kind == PhotoKind.RESULT
+        // «полоски» (сборка 35) — только для листов в подробном режиме: прибор
+        // снимают крупно, дробить нечего, а лист с мелкой шапкой (номер, даты)
+        // целому кадру как раз не хватает разрешения (жалоба 19–20.11)
+        val useStrips = strips && full && !isResult
         val defaultPrompt = when {
             full && isResult -> AiEngine.PROMPT_RESULT_FULL
             full -> AiEngine.PROMPT_SHEET_FULL
             isResult -> AiEngine.PROMPT_RESULT
             else -> AiEngine.PROMPT_SHEET
         }
-        val prompt = promptChosen.trim().ifBlank { defaultPrompt }
+        val basePrompt = promptChosen.trim().ifBlank { defaultPrompt }
+        // в режиме полос модель должна знать, что перед ней куски одного листа,
+        // иначе транскрибирует каждую полосу отдельно
+        val prompt = if (useStrips) AiEngine.STRIP_PREAMBLE + basePrompt else basePrompt
         scope.launch {
             // засчитаем запрос: свой текст уходит в историю, уже учтённый — счётчик
             val known = graph.dao.findPrompt(p.kind, prompt)
@@ -159,15 +166,19 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                 aiStage = "run"
                 // тип фото задаёт лимит визуальных токенов: прибору крупные цифры
                 // важнее деталей кадра, листу — общий смысл; подробный режим берёт
-                // максимум 1024 (как эталон на ПК) и большой потолок ответа
+                // максимум 1024 (как эталон на ПК) и большой потолок ответа;
+                // «полоски» (сборка 35) — свой лимит на полосу: разрешение не в одном
+                // кадре, а в четырёх, каждый кусок читается своими 512 токенами
                 val maxTokens = when {
+                    useStrips -> AiEngine.IMAGE_TOKENS_STRIP
                     full && isResult -> AiEngine.IMAGE_TOKENS_RESULT_FULL
                     full -> AiEngine.IMAGE_TOKENS_SHEET_FULL
                     isResult -> AiEngine.IMAGE_TOKENS_RESULT
                     else -> AiEngine.IMAGE_TOKENS_SHEET
                 }
                 val nPredict = if (full) AiEngine.N_PREDICT_FULL else AiEngine.N_PREDICT_SHORT
-                val text = graph.ai.recognize(graph.repo.fileOf(p), prompt, maxTokens, nPredict)
+                val nStrips = if (useStrips) AiEngine.STRIP_COUNT else 1
+                val text = graph.ai.recognize(graph.repo.fileOf(p), prompt, maxTokens, nPredict, nStrips)
                 if (text != null) {
                     aiText = text
                     aiStage = "result"
@@ -304,9 +315,9 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             graph = graph,
             photo = p,
             onDismiss = { aiPromptPhoto = null },
-            onStart = { chosen, fullMode ->
+            onStart = { chosen, fullMode, stripsMode ->
                 aiPromptPhoto = null
-                startRecognize(p, chosen, fullMode)
+                startRecognize(p, chosen, fullMode, stripsMode)
             },
         )
     }
@@ -545,7 +556,7 @@ private fun AiPromptDialog(
     graph: AppGraph,
     photo: Photo,
     onDismiss: () -> Unit,
-    onStart: (String, Boolean) -> Unit,
+    onStart: (String, Boolean, Boolean) -> Unit,
 ) {
     val isResult = photo.kind == PhotoKind.RESULT
     val defaultShort = if (isResult) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
@@ -553,6 +564,10 @@ private fun AiPromptDialog(
     val builtin = if (isResult) AiEngine.RESULT_PRESETS else AiEngine.SHEET_PRESETS
     // режим: выключен — прежний быстрый «кратко», включён — полный ответ как на ПК
     var full by remember(photo.id) { mutableStateOf(false) }
+    // «полоски» (сборка 35): лист режется на горизонтальные полосы — мелкая шапка
+    // (номер, даты) распознаётся там, где целый кадр её терял; только в подробном
+    // режиме и только для листов, поэтому состояние живёт рядом с full
+    var strips by remember(photo.id) { mutableStateOf(false) }
     var text by remember(photo.id) { mutableStateOf(defaultShort) }
     var savedList by remember(photo.id) { mutableStateOf(emptyList<AiPrompt>()) }
     var historyList by remember(photo.id) { mutableStateOf(emptyList<AiPrompt>()) }
@@ -598,8 +613,30 @@ private fun AiPromptDialog(
                                 defaultFull -> if (!on) text = defaultShort
                             }
                             full = on
+                            if (!on) strips = false // полоски живут только в подробном
                         },
                     )
+                }
+                if (full && !isResult) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Полосками — чище мелкий текст", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Лист режется на 4 горизонтальные полосы, каждая читается " +
+                                    "отдельно: номер, дата и мелкие строки распознаются там, " +
+                                    "где целый кадр их терял. Плюс минута к времени",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Switch(
+                            checked = strips,
+                            onCheckedChange = { strips = it },
+                        )
+                    }
                 }
                 OutlinedTextField(
                     value = text,
@@ -649,7 +686,7 @@ private fun AiPromptDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onStart(text, full) }) { Text("Распознать") } },
+        confirmButton = { TextButton(onClick = { onStart(text, full, strips) }) { Text("Распознать") } },
         dismissButton = {
             TextButton(onClick = {
                 scope.launch {

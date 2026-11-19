@@ -121,6 +121,27 @@ class AiEngine(private val appContext: Context) {
         const val IMAGE_TOKENS_SHEET_FULL = 1024
         const val IMAGE_TOKENS_RESULT_FULL = 1024
 
+        // «Полоски» (сборка 35, жалоба 19–20.11 «номер всё также не распознал,
+        // качество нужно добыться как на компе»): лист нарезается на 4 горизонтальные
+        // полосы с перекрытием, каждая читается моделью отдельной картинкой одного
+        // запроса (нативная нарезка crop_strip в ai_jni.cpp). Выгода двойная:
+        // attention кодировщика квадратичен ВНУТРИ картинки — 4 полосы по 512 токенов
+        // сопоставимы по времени с одним «подробным» кадром 1024, хотя пикселей
+        // почти вдвое больше; и разрешение на строку мелкого текста в разы выше.
+        // Лимит на полосу 512 — проверенный бюджет «кратко»; 4×512 ≈ 1900 реальных
+        // токенов влезают в n_ctx=4096 вместе с запросом, потолок ответа натив
+        // урезает сам (остаток контекста).
+        const val IMAGE_TOKENS_STRIP = 512
+        const val STRIP_COUNT = 4
+
+        // без этого пояснения модель видит 4 снимка и транскрибирует каждый кусок
+        // отдельно — дублированный текст вместо одного; клеится перед запросом
+        const val STRIP_PREAMBLE =
+            "Это один лист, снятый полосами: ниже идут снимки соседних горизонтальных " +
+            "полос одного и того же листа сверху вниз, с перекрытием. Перекрывающиеся " +
+            "куски полос — это одно и то же. Собери полосы воедино и выполни запрос " +
+            "к целому листу ровно один раз:\n\n"
+
         // Потолок генерации (уходит в nativeRecognize как nPredict):
         // 96 — «кратко»: thinking-off, промпт просит 3–4 предложения, ответ
         // укладывается; прежние 160 съедал внутренний черновик.
@@ -383,6 +404,7 @@ class AiEngine(private val appContext: Context) {
         prompt: String,
         imageMaxTokens: Int,
         nPredict: Int = N_PREDICT_SHORT,
+        nStrips: Int = 1,
     ): String? = withContext(Dispatchers.IO) {
         if (handle == 0L) {
             lastError = "модель не загружена в память телефона"
@@ -411,7 +433,7 @@ class AiEngine(private val appContext: Context) {
             // потолок ответа задаёт режим: N_PREDICT_SHORT («кратко», ответ
             // укладывается) или N_PREDICT_FULL («подробно», полный текст листа);
             // в native цикл и так проверяет отмену на каждом токене
-            nativeRecognize(handle, image.absolutePath, prompt, nPredict, imageMaxTokens)
+            nativeRecognize(handle, image.absolutePath, prompt, nPredict, imageMaxTokens, nStrips)
         } finally {
             poll.cancel()
             runCatching { poll.join() } // опросчик должен точно завершиться до выгрузки модели
@@ -529,7 +551,7 @@ class AiEngine(private val appContext: Context) {
 
     external fun nativeInit(modelPath: String, mmprojPath: String, nThreads: Int): Long
     external fun nativeStats(handle: Long): LongArray?
-    external fun nativeRecognize(handle: Long, imagePath: String, prompt: String, nPredict: Int, imageMaxTokens: Int): ByteArray?
+    external fun nativeRecognize(handle: Long, imagePath: String, prompt: String, nPredict: Int, imageMaxTokens: Int, nStrips: Int): ByteArray?
     external fun nativeCancel(handle: Long)
     external fun nativeUnload(handle: Long)
     external fun nativeProgress(handle: Long): Long
