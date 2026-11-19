@@ -39,6 +39,18 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
+// Номер сборки приходит из build.gradle.kts (-DNARYAD_VERSION_CODE=NN).
+// Зачем: журнал на телефоне один файл на все прогоны и переустановки APK, а
+// заголовки прогонов были одинаковые — 19.11 прислали отчёт со старой сборки,
+// и отличить её от новой удалось только по поведению кода. Теперь каждая
+// строка «запуск» несёт номер сборки.
+#ifndef NARYAD_VERSION_CODE
+#define NARYAD_VERSION_CODE "?"
+#endif
+#define NARYAD_STR2(x) #x
+#define NARYAD_STR(x) NARYAD_STR2(x)
+#define NARYAD_BUILD NARYAD_STR(NARYAD_VERSION_CODE)
+
 namespace {
 
 // журнал движка: без adb logcat недоступен владельцу, поэтому каждую строку
@@ -1212,7 +1224,7 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeSetPaths(JNIEnv * env, jobject /*thiz*/,
             }
             abort();
         });
-        note_log("=== запуск приложения: журнал движка дублируется на диск ===");
+        note_log("=== запуск приложения: журнал движка дублируется на диск (сборка " NARYAD_BUILD ") ===");
     });
 }
 

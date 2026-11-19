@@ -21,6 +21,15 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
+        // номер сборки проникает в нативный код: заголовок каждого прогона
+        // журнала помечен сборкой — иначе прогоны старого и нового APK в одном
+        // журнале неотличимы (19.11: отчёт пришёл со старой сборки, отличить
+        // удалось только по поведению кода)
+        externalNativeBuild {
+            cmake {
+                arguments += "-DNARYAD_VERSION_CODE=${versionCode}"
+            }
+        }
     }
 
     externalNativeBuild {

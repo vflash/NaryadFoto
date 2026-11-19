@@ -6,6 +6,15 @@ project(naryadai C CXX)
 
 get_filename_component(LLAMA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/llama.cpp" ABSOLUTE)
 
+# gradlew передаёт -DNARYAD_VERSION_CODE=26 — до CMake это доходит как
+# кэш-переменная, здесь преобразуем её в define компилятора: ai_jni.cpp
+# помечает номером сборки заголовок каждого прогона журнала (без номера прогоны
+# старого и нового APK в одном журнале неотличимы — 19.11 прислали отчёт со
+# старой сборки).
+if(DEFINED NARYAD_VERSION_CODE)
+    add_compile_definitions(NARYAD_VERSION_CODE=${NARYAD_VERSION_CODE})
+endif()
+
 set(BUILD_SHARED_LIBS   OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS   OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
