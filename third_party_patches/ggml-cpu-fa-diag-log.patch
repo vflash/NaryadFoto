@@ -1,0 +1,41 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 7c25427..a6ad8ff 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9483,6 +9508,36 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+ #endif
+         use_tiled &= (DV % f32_epr == 0);
+ #endif
++        // НАРЯДФОТО диагностика (сборка 30): журнал с телефона показал FLASH_ATTN_EXT на
++        // 0.085 GFLOPS — в десятки раз медленнее даже скалярного кода. Строка ниже покажет,
++        // каким путём пошёл узел (tiled/one_chunk), число потоков и скомпилирована ли NEON-
++        // ветка simd_gemm в этом файле (f16-каст K/V из mtmd тут же меняет судьбу тайловой
++        // раскладки). Печатается для двух первых вызовов, дальше молчит.
++        {
++            static int fa_dbg_count = 0;
++            if (fa_dbg_count < 2) {
++                fa_dbg_count++;
++#ifdef GGML_SIMD
++                const int fa_simd_built = 1;
++#else
++                const int fa_simd_built = 0;
++#endif
++#ifdef __ARM_NEON
++                const int fa_neon_built = 1;
++#else
++                const int fa_neon_built = 0;
++#endif
++#ifdef __ARM_FEATURE_SVE
++                const int fa_sve_built = 1;
++#else
++                const int fa_sve_built = 0;
++#endif
++                GGML_LOG_INFO("FA-DBG %d: N=%lld nkv=%lld heads=%lld DK=%lld DV=%lld nth=%d ref=%d tiled=%d | simd=%d neon=%d sve=%d\n",
++                    fa_dbg_count, (long long)N, (long long)nek1, (long long)neq2,
++                    (long long)DK, (long long)DV, nth, (int)use_ref, (int)use_tiled,
++                    fa_simd_built, fa_neon_built, fa_sve_built);
++            }
++        }
+         int current_chunk = ith;
+ 
+         while (current_chunk < nchunk) {
