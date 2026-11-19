@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
-index 57a4a56..c8b21af 100644
+index 57a4a56..58d4563 100644
 --- a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
 +++ b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
 @@ -1493,9 +1493,24 @@ class tensor_traits : public ggml::cpu::tensor_traits {
@@ -30,54 +30,46 @@ index 57a4a56..c8b21af 100644
          const size_t n = tensor->ne[1];
          const size_t k = tensor->ne[0];
  
-@@ -1791,6 +1806,46 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
+@@ -1791,6 +1806,38 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
  namespace ggml::cpu::kleidiai {
  class extra_buffer_type : ggml::cpu::extra_buffer_type {
      bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
 +        // патч NaryadFoto (third_party_patches/kleidiai-unpacked-fallback.patch) — зачем:
 +        // ggml-cpu.cpp делегирует нам весь вопрос «поддерживаем ли узел», если хоть один
-+        // его вес лежит в этом буфере — ответ здесь решает судьку узла для ОБОИХ бэкендов
++        // его вес лежит в этом буфере — ответ здесь решает судьбу узла для ОБОИХ бэкендов
 +        // (и у нас, и у CPU-устройства), поэтому «нет» для веса, уже попавшего в этот
 +        // буфер, означает «планировщик не нашёл ни одного бэкенда» и GGML_ASSERT(
 +        // *cur_backend_id != -1) в ggml-backend.cpp.
++        // Главный закон здесь: ответ может зависеть только от самого узла (оператор, тип
++        // веса, размеры) и НЕ должен зависеть от «в буфере ли вес» / «упакован ли вес» /
++        // «есть ли данные» — загрузчик тем же предикатом пробует узел ДО того, как пустить
++        // вес в этот буфер. Нарушения карались assert'ом: сборки 18–21 разрешили не-MUL_MAT
++        // узлы (f32 нормы и свёртки shortconv упаковались, а на их же узлах бэкендов не
++        // осталось), сборка 22 разрешила MUL_MAT «без упаковки» (проба согласилась на вес,
++        // а в рантайме тот же f32-вес уже с заголовком упаковки — цепочка ядер отказывает,
++        // assert снова).
 +        // Этот буфер участвует ТОЛЬКО в MUL_MAT: нормы, свёртки, im2col, GET_ROWS считает
-+        // общий ggml-cpu путь, и их веса (f32 нормы, свёртки shortconv 7x2048) нельзя
-+        // переупаковывать сюда — общие ядра упакованные байты прочтут мусор. Запрет
-+        // не-MUL_MAT узлов срабатывает ещё на пробах загрузчика (weight_buft_supported
-+        // пробует каждую весу её же потребителем), поэтому такие веса остаются в обычном
-+        // CPU-буфере — ровно так основная модель жила в сборках 13–17. Первая версия
-+        // этого патча (сборки 18–21) разрешала не-MUL_MAT узлы — norms/conv затянулись
-+        // в repack, и на их же узлах sched_reserve основной модели упал в тот assert
-+        // (журнал сборки 21, стопки расшифрованы addr2line: resolve_fused_ops).
-+        // Для mmproj исключение не нужно: f16 patch_embd тоже уходит в CPU-буфер, а
-+        // ускорение кодировщика дают квантованные MUL_MAT-веса — их разрешает блок ниже.
++        // общий ggml-cpu путь, и загрузчик оставляет их веса в обычном CPU-буфере — так
++        // основная модель жила в сборках 13–17.
 +        if (op->op != GGML_OP_MUL_MAT) {
 +            return false;
 +        }
-+        bool packed_here = false;
-+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
-+            const ggml_tensor * s = op->src[i];
-+            // s->data может быть nullptr: загрузчик весов (llama-model-loader.cpp,
-+            // weight_buft_supported) пробует supports_op на весах, ещё не выделенных
-+            // в память, — буфер-заглушку он вешает заранее. Заголовок упаковки читаем
-+            // только по реальному адресу.
-+            if (s && s->buffer && s->data && s->buffer->buft->context == this &&
-+                kleidiai_is_weight_header_valid(kleidiai_weight_header_from_ptr(s->data))) {
-+                packed_here = true;
-+                break;
-+            }
-+        }
-+        if (!packed_here) {
-+            // MUL_MAT с весом «как есть» (формат без ядра, заголовок упаковки не проставлен):
-+            // считает общий ggml-cpu путь — get_tensor_traits ниже такому узлу отказывает,
-+            // и ggml-cpu берёт его сам. Так веса кодировщика снимка (q8_1 под маской Q8_0)
-+            // не роняют загрузку (сборка 8) и не лишают планировщик бэкендов (сборки 14–17).
++        // веса «безъядерных» типов (f16 patch_embd, q8_1 под маской Q8_0 в mmproj, а если
++        // в сборке нет f32-ядер — то и f32) repack не упаковывает, а кладёт «как есть»
++        // (memcpy в repack выше), и MUL_MAT с ними считает общий ggml-cpu путь. Согласие
++        // зависит только от типа — значит одинаковое и на пробе, и в рантайме (без этого
++        // сборки 8 падали assert'ом repack, а 14–17 теряли бэкенды на тёплом прогоне).
++        if (!(op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q4_K ||
++              op->src[0]->type == GGML_TYPE_Q8_0 || op->src[0]->type == GGML_TYPE_Q6_K ||
++              op->src[0]->type == GGML_TYPE_F32)) {
 +            return true;
 +        }
++        // ниже — не тронутый upstream: ядренные типы пропускаем только когда под узел
++        // действительно есть ядро и форма; оценка только по типу и размерам.
          // GET_ROWS needs the original weights in a native buffer.
          if (op->op != GGML_OP_MUL_MAT) {
              return false;
-@@ -1858,6 +1913,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+@@ -1858,6 +1905,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
      ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
          if (op->op == GGML_OP_MUL_MAT) {
              if (op->src[0]->buffer && op->src[0]->buffer->buft->context == this) {
