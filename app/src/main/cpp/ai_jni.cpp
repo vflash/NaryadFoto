@@ -326,7 +326,34 @@ void journal_lib_bases(int fd) {
     }
 }
 
+// abort() в bionic шлёт SIGABRT ВСЕМ потокам процесса сразу, а не только тому,
+// что его позвал: в журнале сборки 25 из-за этого печатались два дампа вылета
+// одновременно и строки перемешивались в нечитаемую кашу. Разбирает вылет первый
+// пришедший поток; остальные помечают «вылет был и у меня» и ждут, пока первый
+// допишет разбор (после этого он же и умертвит процесс).
+std::atomic<bool> g_crash_dumping{false};
+std::atomic<bool> g_crash_dump_done{false};
+
 void crash_handler(int sig, siginfo_t * info, void * uc_v) {
+    if (g_crash_dumping.exchange(true)) {
+        if (g_journal_path[0]) {
+            int fd = open(g_journal_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (fd >= 0) {
+                static const char dup[] = "\n(вылет и в этом потоке — разбор пишет первый)\n";
+                (void)!write(fd, dup, sizeof(dup) - 1);
+                close(fd);
+            }
+        }
+        // к общему разбору не лезем; ждём (до 3 с), пока первый поток допишет
+        // дамп и умертвит процесс. Если процесс почему-то жив — поток просто
+        // продолжится с того места, где встал.
+        for (int i = 0; i < 300 && !g_crash_dump_done.load(); ++i) {
+            struct timespec ts;
+            ts.tv_sec = 0; ts.tv_nsec = 10000000;  // 10 мс
+            nanosleep(&ts, nullptr);
+        }
+        return;
+    }
     if (g_journal_path[0]) {
         int fd = open(g_journal_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
         if (fd >= 0) {
@@ -386,6 +413,7 @@ void crash_handler(int sig, siginfo_t * info, void * uc_v) {
             close(fd);
         }
     }
+    g_crash_dump_done = true;  // ожидающие потоки из защиты выше могут отпускать
     // отдаём смерть обычному обработчику, чтобы ОС отработала вылет как обычно
     struct sigaction dfl;
     memset(&dfl, 0, sizeof(dfl));
@@ -936,10 +964,21 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
                 e->prog_a = 0;
                 e->prog_b = 0;
             }
+            // почанковые строки в журнал: вылет посреди чанка раньше не называл
+            // ничего (виден только «старт»), теперь по последним строкам видно,
+            // на каком чанке (снимок или текст) всё оборвалось
+            const long long cnt = (long long) mtmd_input_chunk_get_n_tokens(ch);
+            char cln[128];
+            snprintf(cln, sizeof cln, "распознавание: чанк %zu/%zu — %s, %lld токенов",
+                     ci + 1, nchunks, is_text ? "текст" : "снимок", cnt);
+            note_log(cln);
             const long long c0 = now_ms();
             res = mtmd_helper_eval_chunk_single(e->mctx, e->lctx, ch, n_past, 0, 2048,
                                                 ci + 1 == nchunks, &n_past);
             const long long cd = now_ms() - c0;
+            snprintf(cln, sizeof cln, "распознавание: чанк %zu/%zu готов за %lld мс",
+                     ci + 1, nchunks, cd);
+            note_log(cln);
             if (is_text) txt_ms += cd; else pic_ms += cd;
             if (res != 0) break;
             done_tokens += (long long) mtmd_input_chunk_get_n_tokens(ch);
