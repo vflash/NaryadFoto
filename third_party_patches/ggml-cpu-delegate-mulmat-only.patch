@@ -1,0 +1,29 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 2978340..b939e23 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -434,8 +434,22 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+     for (int i = 0; i < 4; i++) {
+         if (op->src[i] && op->src[i]->buffer &&
+             ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
+-            auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
+-            return buf_extra->supports_op(dev, op);
++            // патч NaryadFoto (third_party_patches/ggml-cpu-delegate-mulmat-only.patch) — зачем:
++            // extra-буферу можно делегировать весь вопрос о поддержке только MUL_MAT — это
++            // единственный оператор, чьё ядро читает упаковку (заголовок GGML_KLEIDIAI_PACK).
++            // Делегирование остальных узлов уже роняло приложение: журнал сборки 23 назвал
++            // вылет точно — «sched: нет бэкенда для узла 'node_0' [IM2COL]», где src[0]
++            // 'v.patch_embd.weight' (f16) лежал в буфере 'CPU_KLEIDIAI' (его забрал наш
++            // mtmd-kleidiai-buft). Буфер честно ответил «im2col — не мой» (главный закон
++            // «проба == рантайм» из kleidiai-unpacked-fallback), и узел не достался никому:
++            // этот ответ стал ответом и за CPU-устройство, таблица ggml-cpu ниже не опрашивалась.
++            // Безъядерные веса лежат в extra-буфере «как есть» (ровно ggml_nbytes), поэтому
++            // все прочие операторы общий путь ggml-cpu считает по обычным адресам корректно.
++            if (op->op == GGML_OP_MUL_MAT) {
++                auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
++                return buf_extra->supports_op(dev, op);
++            }
++            break;
+         }
+     }
+ 
