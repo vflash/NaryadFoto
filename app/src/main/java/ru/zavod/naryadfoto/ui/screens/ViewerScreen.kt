@@ -31,6 +31,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -125,10 +126,17 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
     // страница с включённым зумом — по ней листание рулона отключено
     var zoomedPage by remember { mutableIntStateOf(-1) }
 
-    // запуск распознавания с запросом, выбранным в диалоге (пустой — дефолт по виду фото)
-    fun startRecognize(p: Photo, promptChosen: String) {
+    // запуск распознавания с запросом и режимом, выбранными в диалоге
+    // (пустой запрос — дефолт по виду фото; full — «подробно»: полный снимок,
+    // большой потолок ответа и промпт на полный текст)
+    fun startRecognize(p: Photo, promptChosen: String, full: Boolean) {
         val isResult = p.kind == PhotoKind.RESULT
-        val defaultPrompt = if (isResult) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
+        val defaultPrompt = when {
+            full && isResult -> AiEngine.PROMPT_RESULT_FULL
+            full -> AiEngine.PROMPT_SHEET_FULL
+            isResult -> AiEngine.PROMPT_RESULT
+            else -> AiEngine.PROMPT_SHEET
+        }
         val prompt = promptChosen.trim().ifBlank { defaultPrompt }
         scope.launch {
             // засчитаем запрос: свой текст уходит в историю, уже учтённый — счётчик
@@ -149,9 +157,16 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             } else {
                 aiStage = "run"
                 // тип фото задаёт лимит визуальных токенов: прибору крупные цифры
-                // важнее деталей кадра, листу — общий смысл
-                val maxTokens = if (isResult) AiEngine.IMAGE_TOKENS_RESULT else AiEngine.IMAGE_TOKENS_SHEET
-                val text = graph.ai.recognize(graph.repo.fileOf(p), prompt, maxTokens)
+                // важнее деталей кадра, листу — общий смысл; подробный режим берёт
+                // максимум 1024 (как эталон на ПК) и большой потолок ответа
+                val maxTokens = when {
+                    full && isResult -> AiEngine.IMAGE_TOKENS_RESULT_FULL
+                    full -> AiEngine.IMAGE_TOKENS_SHEET_FULL
+                    isResult -> AiEngine.IMAGE_TOKENS_RESULT
+                    else -> AiEngine.IMAGE_TOKENS_SHEET
+                }
+                val nPredict = if (full) AiEngine.N_PREDICT_FULL else AiEngine.N_PREDICT_SHORT
+                val text = graph.ai.recognize(graph.repo.fileOf(p), prompt, maxTokens, nPredict)
                 if (text != null) {
                     aiText = text
                     aiStage = "result"
@@ -273,9 +288,9 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             graph = graph,
             photo = p,
             onDismiss = { aiPromptPhoto = null },
-            onStart = { chosen ->
+            onStart = { chosen, fullMode ->
                 aiPromptPhoto = null
-                startRecognize(p, chosen)
+                startRecognize(p, chosen, fullMode)
             },
         )
     }
@@ -492,21 +507,25 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
 }
 
 /**
- * Диалог запроса к ИИ перед распознаванием: редактируемое поле, готовые
- * запросы (встроенные и сохранённые пользователем) и история использованных.
- * Подстановка по тапу, строки пользователя удаляются крестиком.
+ * Диалог запроса к ИИ перед распознаванием: переключатель режима
+ * («кратко»/«подробно»), редактируемое поле, готовые запросы (встроенные и
+ * сохранённые пользователем) и история использованных. Подстановка по тапу,
+ * строки пользователя удаляются крестиком.
  */
 @Composable
 private fun AiPromptDialog(
     graph: AppGraph,
     photo: Photo,
     onDismiss: () -> Unit,
-    onStart: (String) -> Unit,
+    onStart: (String, Boolean) -> Unit,
 ) {
     val isResult = photo.kind == PhotoKind.RESULT
-    val defaultPrompt = if (isResult) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
+    val defaultShort = if (isResult) AiEngine.PROMPT_RESULT else AiEngine.PROMPT_SHEET
+    val defaultFull = if (isResult) AiEngine.PROMPT_RESULT_FULL else AiEngine.PROMPT_SHEET_FULL
     val builtin = if (isResult) AiEngine.RESULT_PRESETS else AiEngine.SHEET_PRESETS
-    var text by remember(photo.id) { mutableStateOf(defaultPrompt) }
+    // режим: выключен — прежний быстрый «кратко», включён — полный ответ как на ПК
+    var full by remember(photo.id) { mutableStateOf(false) }
+    var text by remember(photo.id) { mutableStateOf(defaultShort) }
     var savedList by remember(photo.id) { mutableStateOf(emptyList<AiPrompt>()) }
     var historyList by remember(photo.id) { mutableStateOf(emptyList<AiPrompt>()) }
     var refresh by remember { mutableIntStateOf(0) }
@@ -514,7 +533,9 @@ private fun AiPromptDialog(
     LaunchedEffect(photo.id, refresh) {
         val recent = graph.dao.recentPrompts(photo.kind)
         // предзаполнение: последним использованным запросом этого вида
-        if (text == defaultPrompt && recent.isNotEmpty()) text = recent.first().text
+        if ((text == defaultShort || text == defaultFull) && recent.isNotEmpty()) {
+            text = recent.first().text
+        }
         savedList = graph.dao.savedPrompts(photo.kind)
         historyList = recent
     }
@@ -526,6 +547,32 @@ private fun AiPromptDialog(
                 Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Подробный режим", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Полный текст с фото без сокращений, снимок крупнее — " +
+                                "заметно дольше, до нескольких минут",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(
+                        checked = full,
+                        onCheckedChange = { on ->
+                            // сменили режим — дефолтный текст меняем только если
+                            // пользователь не правил его под себя
+                            when (text) {
+                                defaultShort -> if (on) text = defaultFull
+                                defaultFull -> if (!on) text = defaultShort
+                            }
+                            full = on
+                        },
+                    )
+                }
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
@@ -574,7 +621,7 @@ private fun AiPromptDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onStart(text) }) { Text("Распознать") } },
+        confirmButton = { TextButton(onClick = { onStart(text, full) }) { Text("Распознать") } },
         dismissButton = {
             TextButton(onClick = {
                 scope.launch {

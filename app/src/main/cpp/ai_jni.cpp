@@ -961,6 +961,14 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
         }
         e->st_ptok = ptokens;
         e->st_itok = itokens;
+        // подробный режим просит 2048 токенов ответа, а снимок на 1024 токена плюс
+        // запрос съедают половину контекста; если пользовательский запрос длиннее,
+        // потолок урезаем до остатка n_ctx — иначе decode уходит за границу KV-кэша
+        if (const int32_t room = llama_n_ctx(e->lctx) - (int32_t) ptokens - 4; nPredict > room) {
+            nPredict = room > 0 ? room : 0;
+            note_log("распознавание: потолок ответа урезан до " + std::to_string(nPredict)
+                     + " токенов — остаток контекста");
+        }
         e->prog_b = (int) (ptokens + nPredict);
         e->prog_a = 0;
         e->prog_phase = 2;
