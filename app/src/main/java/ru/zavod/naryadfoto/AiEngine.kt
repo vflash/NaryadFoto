@@ -389,10 +389,12 @@ class AiEngine(private val appContext: Context) {
      * нужно именно по нему: runCatching не спасает от нативного вылета процесса).
      * Надёжнее кольцевого буфера в памяти его дисковая копия (engine.log): она
      * переживает нативный вылет, поэтому после краха журнал снимаем именно с неё. */
-    fun engineLog(): String {
+    fun engineLog(): String = engineLogBody(take = 13_000)
+
+    private fun engineLogBody(take: Int): String {
         val crash = runCatching {
             val f = CrashLog.fileFor(appContext)
-            if (f.exists()) "─── СБОЙ ПРИЛОЖЕНИЯ (хвост) ───\n" + f.readText().takeLast(2000) + "\n"
+            if (f.exists()) "─── СБОЙ ПРИЛОЖЕНИЯ (хвост) ───\n" + f.readText().takeLast(minOf(take, 2000)) + "\n"
             else ""
         }.getOrDefault("")
         val disk = runCatching {
@@ -400,12 +402,43 @@ class AiEngine(private val appContext: Context) {
             // растущий файл читаем с конца: в буфер обмена и в одно сообщение чата
             // влезает не всё (40 тыс. знаков сообщение обрывается), а важен именно
             // хвост — последние события перед вылетом: упаковка mmproj и метка краха
-            if (f.exists()) "─── ЖУРНАЛ ДВИЖКА (хвост копий с диска, запуски подряд) ───\n" +
-                f.readText().takeLast(13_000) + "\n"
+            if (f.exists()) "─── ЖУРНАЛ ДВИЖКА (копии с диска, запуски подряд" +
+                (if (take == Int.MAX_VALUE) ", целиком" else ", хвост") + ") ───\n" +
+                f.readText().takeLast(take) + "\n"
             else ""
         }.getOrDefault("")
         return crash + if (disk.isNotEmpty()) disk
         else runCatching { nativeEngineLog() }.getOrDefault("")
+    }
+
+    /** Сохраняет весь журнал движка в файл «Загрузки» телефона — по просьбе владельца:
+     * буфер обмена режет хвост (40 тыс. знаков на сообщение), а разбирать вылеты нужно
+     * по полному файлу. Android 10+ пишет через MediaStore без разрешений; на старых —
+     * в собственную папку «Загрузки» приложения (разрешение на память не просим никогда).
+     * Возвращает понятное сообщение, куда лёг файл (или почему не вышло). */
+    fun saveEngineLogFile(): String = try {
+        val name = "naryadfoto-zhurnal-" +
+            java.text.SimpleDateFormat("dd-MM-yyyy_HHmmss", java.util.Locale.US).format(java.util.Date()) + ".txt"
+        val bytes = engineLogBody(Int.MAX_VALUE).toByteArray()
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+            }
+            val uri = appContext.contentResolver
+                .insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("телефон не дал файл в «Загрузках»")
+            (appContext.contentResolver.openOutputStream(uri)
+                ?: error("файл не открылся на запись")).use { it.write(bytes) }
+            "Журнал сохранён в «Загрузки», файл $name"
+        } else {
+            val dir = appContext.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: aiDir
+            val f = File(dir, name)
+            f.writeBytes(bytes)
+            "Журнал сохранён во «Загрузки» приложения: ${f.absolutePath}"
+        }
+    } catch (e: Exception) {
+        "Не удалось сохранить журнал: ${e.message}"
     }
 
     external fun nativeInit(modelPath: String, mmprojPath: String, nThreads: Int): Long

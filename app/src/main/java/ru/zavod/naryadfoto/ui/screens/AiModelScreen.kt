@@ -254,6 +254,13 @@ fun AiModelScreen(graph: AppGraph, onBack: () -> Unit) {
                         Text(if (logCopied) "Журнал скопирован ✓ — вставь в любое поле"
                             else "Скопировать журнал движка")
                     }
+                    // вырезание журнала из буфера режется по длине вставки; файл —
+                    // целиком и переживает вылет: «Загрузки» телефона
+                    OutlinedButton(onClick = {
+                        message = ai.saveEngineLogFile()
+                    }) {
+                        Text("Сохранить журнал движка в файл «Загрузки»")
+                    }
                 }
             }
 

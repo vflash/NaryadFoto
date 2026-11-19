@@ -418,6 +418,11 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                         )
                         copiedLog = true
                     }) { Text(if (copiedLog) "Журнал скопирован ✓" else "Скопировать журнал движка") }
+                    TextButton(onClick = {
+                        android.widget.Toast.makeText(
+                            context, graph.ai.saveEngineLogFile(), android.widget.Toast.LENGTH_LONG,
+                        ).show()
+                    }) { Text("Сохранить журнал в файл") }
                 }
             },
             confirmButton = {
@@ -450,6 +455,11 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                         )
                         copiedMsgLog = true
                     }) { Text(if (copiedMsgLog) "Журнал скопирован ✓" else "Скопировать журнал движка") }
+                    TextButton(onClick = {
+                        android.widget.Toast.makeText(
+                            context, graph.ai.saveEngineLogFile(), android.widget.Toast.LENGTH_LONG,
+                        ).show()
+                    }) { Text("Сохранить журнал в файл") }
                 }
             },
             confirmButton = { TextButton(onClick = { aiStage = "idle" }) { Text("Понятно") } },
