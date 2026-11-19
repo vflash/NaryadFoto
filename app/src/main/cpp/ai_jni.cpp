@@ -10,6 +10,7 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/mman.h>  // mincore — «страница в памяти?», системный вызов, безопасен во время вылета
 #include <unistd.h>
 #include <ucontext.h>  // регистры в момент сигнала (PC/LR) для разбора вылета
 
@@ -225,6 +226,106 @@ void journal_mem_fd(int fd, const char * label) {
     (void)!write(fd, "\n", 1);
 }
 
+// страница отображена в памяти? mincore — только системный вызов: без памяти,
+// без блокировок; им защищаем каждое чтение чужого стека в обработчике вылета
+int page_mapped(unsigned long long a) {
+    unsigned char vec = 0;
+    return mincore(reinterpret_cast<void *>(static_cast<uintptr_t>(a & ~0xFFFULL)),
+                   4096, &vec) == 0 && (vec & 1) != 0;
+}
+
+// значение — адрес внутри нашей движковой либы (весь llama/ggml/mtmd статически
+// влинкованы в libnaryadai.so, значит все «свои» возвраты видны по этому диапазону)
+int in_engine_lib(unsigned long long v) {
+    for (int i = 0; i < g_nlibs; ++i) {
+        if (strcmp(g_libs[i].name, "libnaryadai.so") == 0 &&
+            v >= g_libs[i].base && v - g_libs[i].base < g_libs[i].size) return 1;
+    }
+    return 0;
+}
+
+void stop_label(char * lab, int * ln, int i) {  // «стопка N: » в буфер без printf
+    const char * p = "стопка ";
+    while (*p) lab[(*ln)++] = *p++;
+    if (i >= 10) lab[(*ln)++] = char('0' + i / 10);
+    lab[(*ln)++] = char('0' + i % 10);
+    lab[(*ln)++] = ':'; lab[(*ln)++] = ' ';
+}
+
+// сборка 21: в bionic этого телефона нет unw_backtrace (журнал 20: «раскрутчика
+// стека нет»), а сигнал 6 зовёт libc из своих проверок (Scudo/stack-smash/fortify) —
+// без стека не назвать, КТО их позвал. Разворачиваем сами, двумя способами:
+// 1) цепочка кадровых указателей x29: компилятор сохраняет пару (предыдущий x29,
+//    адрес возврата) в [x29] и [x29+8]; если код с кадровыми указателями — это
+//    точные стопки один за другим;
+// 2) линеенный скан стека вверх от x29: все значения, попадающие в диапазон
+//    нашей либы — кандидаты в адреса возврата; среди мусора есть настоящие,
+//    на ПК по смещениям через addr2line разберём настоящие.
+void journal_walk_fp(int fd, unsigned long long fp) {
+    static const char head[] = "стопки по цепочке кадров (x29):\n";
+    (void)!write(fd, head, sizeof(head) - 1);
+    int printed = 0;
+    for (int i = 0; i < 32 && fp; ++i) {
+        if (!page_mapped(fp)) {
+            static const char bad[] = "(цепочка ушла за пределы памяти)\n";
+            (void)!write(fd, bad, sizeof(bad) - 1);
+            break;
+        }
+        unsigned long long ret = *reinterpret_cast<unsigned long long *>(static_cast<uintptr_t>(fp + 8));
+        unsigned long long next = *reinterpret_cast<unsigned long long *>(static_cast<uintptr_t>(fp));
+        char lab[24]; int ln = 0; stop_label(lab, &ln, i);
+        journal_addr_fd(fd, lab, ret);
+        ++printed;
+        // следующий кадр лежит выше текущего; прыжок странного размера = цепочка
+        // оборвалась (в этих фреймах нет кадровых указателей) — останавливаемся
+        if (next <= fp || next - fp > (1ULL << 20)) break;
+        fp = next;
+    }
+    if (!printed) {
+        static const char none[] = "(цепочка кадров не началась — x29 не используется)\n";
+        (void)!write(fd, none, sizeof(none) - 1);
+    }
+}
+
+void journal_stack_scan(int fd, unsigned long long from) {
+    static const char head[] = "адреса движка в стеке (кандидаты в стопки):\n";
+    (void)!write(fd, head, sizeof(head) - 1);
+    int printed = 0;
+    unsigned long long prev = 0;
+    for (int i = 0; printed < 24 && i < 16384; ++i) {  // 128 КБ вверх от точки отсчёта
+        unsigned long long a = (from & ~7ULL) + static_cast<unsigned long long>(i) * 8;
+        if ((a & 0xFFF) == 0 && !page_mapped(a)) break;  // край стека — дальше не читаем
+        unsigned long long v = *reinterpret_cast<unsigned long long *>(static_cast<uintptr_t>(a));
+        if (v == prev || !in_engine_lib(v)) continue;
+        char lab[24]; int ln = 0; stop_label(lab, &ln, printed);
+        journal_addr_fd(fd, lab, v);
+        prev = v; ++printed;
+    }
+    if (!printed) {
+        static const char none[] = "(адресов движка в стеке не найдено)\n";
+        (void)!write(fd, none, sizeof(none) - 1);
+    }
+}
+
+// записанные при старте базовые адреса либ — по ним смещения из «стопок» превращаем
+// на ПК в строки исходников (addr2line). Это надёжнее вычитки /proc/self/maps:
+// журнал 19–20 показал, что карты могут выйти пустыми, а bases dl_iterate_phdr отдал
+void journal_lib_bases(int fd) {
+    static const char head[] = "движок в памяти:\n";
+    (void)!write(fd, head, sizeof(head) - 1);
+    for (int i = 0; i < g_nlibs; ++i) {
+        (void)!write(fd, g_libs[i].name, strlen(g_libs[i].name));
+        static const char sp[] = " база ";
+        (void)!write(fd, sp, sizeof(sp) - 1);
+        char hex[24];
+        (void)!write(fd, hex, fmt_hex(g_libs[i].base, hex));
+    }
+    if (!g_nlibs) {
+        static const char none[] = "(адреса либ не записаны)\n";
+        (void)!write(fd, none, sizeof(none) - 1);
+    }
+}
+
 void crash_handler(int sig, siginfo_t * info, void * uc_v) {
     if (g_journal_path[0]) {
         int fd = open(g_journal_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
@@ -247,7 +348,8 @@ void crash_handler(int sig, siginfo_t * info, void * uc_v) {
                 journal_addr_fd(fd, "кто вызвал стоп (LR) ", uc->uc_mcontext.regs[30]);
                 // весь стек вылета: unw_backtrace асинхронно-небезопасна, но процесс уже
                 // умирает, а .eh_frame-раскрутка в bionic блокировок не берёт — риск
-                // умеренный, выгода (названное место вылета) решающая
+                // умеренный, выгода (названное место вылета) решающая; на телефонах без
+                // unw_backtrace вступают самописные разбор x29 и скан стека (сборка 21)
                 static const char ste[] = "стопки в момент вылета:\n";
                 (void)!write(fd, ste, sizeof(ste) - 1);
                 if (g_unw_backtrace) {
@@ -255,22 +357,26 @@ void crash_handler(int sig, siginfo_t * info, void * uc_v) {
                     size_t nf = g_unw_backtrace(frames, 24);
                     for (size_t i = 0; i < nf; ++i) {
                         char lab[16]; int ln = 0;
-                        const char * p = "стопка ";
-                        while (*p) lab[ln++] = *p++;
-                        if (i >= 10) lab[ln++] = char('0' + i / 10);
-                        lab[ln++] = char('0' + i % 10);
-                        lab[ln++] = ':'; lab[ln++] = ' ';
+                        stop_label(lab, &ln, (int) i);
                         (void)!write(fd, lab, ln);
                         journal_addr_fd(fd, "", (unsigned long long) frames[i]);
                     }
                 } else {
                     static const char na[] = "(раскрутчика стека в этой Android нет)\n";
                     (void)!write(fd, na, sizeof(na) - 1);
+                    // x29 при вылете указывает на реальный стек потока (сигнальный фрейм
+                    // лежит на альтернативном стеке — на него смотреть бессмысленно)
+                    unsigned long long fp = uc->uc_mcontext.regs[29];
+                    journal_walk_fp(fd, fp);
+                    journal_stack_scan(fd, fp ? fp : uc->uc_mcontext.sp);
                 }
                 // сколько памяти было у телефона и у процесса в момент вылета —
                 // отличить «уперлись в RAM» от «сломалась логика движка»
                 journal_mem_fd(fd, "память в момент вылета:");
-                // базовый адрес нашей либы в памяти телефона — по нему вычтем смещение
+                // базовый адрес нашей либы в памяти телефона — по нему вычтем смещение;
+                // надёжный источник — записанные при старте базы (журналы 19–20 показали,
+                // что вычитка карт может выходить пустой)
+                journal_lib_bases(fd);
                 static const char mape[] = "карта памяти движка:\n";
                 (void)!write(fd, mape, sizeof(mape) - 1);
                 dump_map_lines(fd, "libnaryadai");
@@ -1009,6 +1115,14 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeSetPaths(JNIEnv * env, jobject /*thiz*/,
     std::call_once(once, [] {
         if (g_journal_fd < 0 && g_journal_path[0]) {
             g_journal_fd = open(g_journal_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        }
+        // сборка 21: системные проверки — Scudo (аллокатор кучи), stack-smash, fortify
+        // — сообщают причину и зовут abort(), а текст пишут ТОЛЬКО в stderr; на Android
+        // stderr никуда не девается, отсюда все «сигнал 6 без единого слова». Перенаправляем
+        // stderr в файл журнала: причина вылета станет читаемой строкой (dup2 — копия того
+        // же fd, записи интерлейвятся с журналом — это нормально)
+        if (g_journal_fd >= 0) {
+            dup2(g_journal_fd, STDERR_FILENO);
         }
         // базовые адреса либ ловим сразу при старте — в обработчике сигнала
         // dl_iterate_phdr небезопасен (см. комментарий у record_lib_bases)

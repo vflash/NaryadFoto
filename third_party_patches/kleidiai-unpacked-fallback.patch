@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
-index 57a4a56..ae4dab8 100644
+index 57a4a56..9e6609c 100644
 --- a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
 +++ b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
 @@ -1493,9 +1493,24 @@ class tensor_traits : public ggml::cpu::tensor_traits {
@@ -30,7 +30,7 @@ index 57a4a56..ae4dab8 100644
          const size_t n = tensor->ne[1];
          const size_t k = tensor->ne[0];
  
-@@ -1791,6 +1806,28 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
+@@ -1791,6 +1806,32 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
  namespace ggml::cpu::kleidiai {
  class extra_buffer_type : ggml::cpu::extra_buffer_type {
      bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
@@ -47,7 +47,11 @@ index 57a4a56..ae4dab8 100644
 +        bool packed_here = false;
 +        for (int i = 0; i < GGML_MAX_SRC; ++i) {
 +            const ggml_tensor * s = op->src[i];
-+            if (s && s->buffer && s->buffer->buft->context == this &&
++            // s->data может быть nullptr: загрузчик весов (llama-model-loader.cpp,
++            // weight_buft_supported) пробует supports_op на весах, ещё не выделенных
++            // в память, — буфер-заглушку он вешает заранее. Заголовок упаковки читаем
++            // только по реальному адресу.
++            if (s && s->buffer && s->data && s->buffer->buft->context == this &&
 +                kleidiai_is_weight_header_valid(kleidiai_weight_header_from_ptr(s->data))) {
 +                packed_here = true;
 +                break;
@@ -59,7 +63,7 @@ index 57a4a56..ae4dab8 100644
          // GET_ROWS needs the original weights in a native buffer.
          if (op->op != GGML_OP_MUL_MAT) {
              return false;
-@@ -1858,6 +1895,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+@@ -1858,6 +1899,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
      ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
          if (op->op == GGML_OP_MUL_MAT) {
              if (op->src[0]->buffer && op->src[0]->buffer->buft->context == this) {
