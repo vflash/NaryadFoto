@@ -1,8 +1,37 @@
 diff --git a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
-index 57a4a56..58d4563 100644
+index 57a4a56..5ed6371 100644
 --- a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
 +++ b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
-@@ -1493,9 +1493,24 @@ class tensor_traits : public ggml::cpu::tensor_traits {
+@@ -649,6 +649,28 @@ static int kleidiai_collect_f32_chain(std::array<ggml_kleidiai_kernels *, GGML_K
+         [&](cpu_feature mask) { return ggml_kleidiai_select_kernels_f32(mask); });
+ }
+ 
++// патч NaryadFoto: «упакует ли repack() этот вес, когда он ляжет в буфер».
++// Точное зеркало решения repack(): формат не из пятёрки q4_0/q4_k/q8_0/q6_k/f32
++// не упаковывается никогда (memcpy «как есть»), а из пятёрки — только когда под
++// формат есть главное ядро (без него цепочка пуста и repack пишет magic=0 с
++// данными «как есть»). Решение зависит только от типа веса и набора ядер в этой
++// сборке — то есть одинаково на пробе загрузчика и в рантайме (главный закон).
++static bool kleidiai_will_pack(ggml_type t) {
++    switch (t) {
++        case GGML_TYPE_Q4_0:
++            return ctx.kernels_q4 != nullptr;
++        case GGML_TYPE_Q4_K:
++            return ctx.kernels_q4k != nullptr;
++        case GGML_TYPE_Q8_0:
++        case GGML_TYPE_Q6_K:
++            return ctx.kernels_q8 != nullptr;
++        case GGML_TYPE_F32:
++            return ctx.kernels_f32 != nullptr;
++        default:
++            return false;
++    }
++}
++
+ static inline int64_t ggml_ne(const ggml_tensor * tensor, int dim) {
+     GGML_ASSERT(dim >= 0 && dim < GGML_MAX_DIMS);
+     return tensor->ne[dim];
+@@ -1493,9 +1515,24 @@ class tensor_traits : public ggml::cpu::tensor_traits {
  
  public:
      int repack(struct ggml_tensor * tensor, const void * data, size_t data_size) {
@@ -30,7 +59,7 @@ index 57a4a56..58d4563 100644
          const size_t n = tensor->ne[1];
          const size_t k = tensor->ne[0];
  
-@@ -1791,6 +1806,38 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
+@@ -1791,6 +1828,55 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
  namespace ggml::cpu::kleidiai {
  class extra_buffer_type : ggml::cpu::extra_buffer_type {
      bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
@@ -48,11 +77,28 @@ index 57a4a56..58d4563 100644
 +        // осталось), сборка 22 разрешила MUL_MAT «без упаковки» (проба согласилась на вес,
 +        // а в рантайме тот же f32-вес уже с заголовком упаковки — цепочка ядер отказывает,
 +        // assert снова).
-+        // Этот буфер участвует ТОЛЬКО в MUL_MAT: нормы, свёртки, im2col, GET_ROWS считает
-+        // общий ggml-cpu путь, и загрузчик оставляет их веса в обычном CPU-буфере — так
-+        // основная модель жила в сборках 13–17.
++        // Любое узел-согласие здесь зависит только от «упакует ли repack эту весь»,
++        // а repack упаковывает только форматы с ядром (см. kleidiai_will_pack ниже).
++        // Не-MUL_MAT узлы (GET_ROWS, IM2COL, нормы, свёртки) согласны на весь ровно
++        // когда она лежит в буфере «как есть» — тогда их считает общий ggml-cpu путь
++        // по обычным адресам, как из обычного CPU-буфера.
++        // Зачем это здесь (журнал 19.11 19:17, сборка 26): token_embd.weight (q6_K)
++        // попал в этот буфер и был упакован в q8-раскладку ядра, а входные эмбеддинги
++        // читаются через GET_ROWS общим путём как блоками q6_K — вместо весов он читает
++        // упаковку, отсюда 256/512 NaN в строке (размер блока q6_K — 256), весь текст
++        // распознавания портился и приложение вылетало по assert'у swiglu. Проба
++        // загрузчика тем же предикатом ответила бы «нет» и оставила весь в обычном
++        // CPU-буфере — так основная модель жила в сборках 13–17.
 +        if (op->op != GGML_OP_MUL_MAT) {
-+            return false;
++            const ggml_tensor * w = nullptr;
++            for (int i = 0; i < 4; i++) {
++                if (op->src[i] && op->src[i]->buffer &&
++                    op->src[i]->buffer->buft->context == this) {
++                    w = op->src[i];
++                    break;
++                }
++            }
++            return w && !kleidiai_will_pack(w->type);
 +        }
 +        // веса «безъядерных» типов (f16 patch_embd, q8_1 под маской Q8_0 в mmproj, а если
 +        // в сборке нет f32-ядер — то и f32) repack не упаковывает, а кладёт «как есть»
@@ -69,7 +115,7 @@ index 57a4a56..58d4563 100644
          // GET_ROWS needs the original weights in a native buffer.
          if (op->op != GGML_OP_MUL_MAT) {
              return false;
-@@ -1858,6 +1905,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+@@ -1858,6 +1944,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
      ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
          if (op->op == GGML_OP_MUL_MAT) {
              if (op->src[0]->buffer && op->src[0]->buffer->buft->context == this) {
