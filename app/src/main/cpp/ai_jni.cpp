@@ -763,6 +763,12 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     llama_log_set(log_to_logcat, nullptr);
     note_log("движок: загрузка модели в память — старт");
     journal_mem_fd(g_journal_fd, "движок: память перед загрузкой весов:");
+    // НАРЯДФОТО (сборка 31): секундомер по фазам инициализации. Журнал знал порядок
+    // меток, но не длительности, а жалоба «загрузка в память медленная» требует чисел:
+    // сколько едят веса (чтение гигабайта + KleidiAI-репак ~345 весей в один поток),
+    // контекст, mmproj. Хвост фаз приписан к прежним меткам — парсинг не ломается.
+    const long long t_init = now_ms();
+    long long t_phase = t_init;
 
     const std::string model = jstring_to_utf8(env, modelPath);
     const std::string mmproj = jstring_to_utf8(env, mmprojPath);
@@ -784,7 +790,15 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
         return 0;
     }
     // фазовые метки: при тихом вылете хвост журнала точно скажет, на каком шаге встал процесс
-    note_log("движок: веса модели в памяти — строим контекст llama");
+    {
+        const long long t = now_ms();
+        char buf[192];
+        snprintf(buf, sizeof(buf),
+                 "движок: веса модели в памяти — строим контекст llama (веса+репак %lld мс)",
+                 t - t_phase);
+        t_phase = t;
+        note_log(buf);
+    }
     journal_mem_fd(g_journal_fd, "движок: память после весов, до контекста:");
 
     llama_context_params cparams = llama_context_default_params();
@@ -830,7 +844,15 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     // поджимается до нужного числа пикселей.
     mtp.image_max_tokens = 1024;
 
-    note_log("движок: контекст llama готов — старт загрузки mmproj");
+    {
+        const long long t = now_ms();
+        char buf[192];
+        snprintf(buf, sizeof(buf),
+                 "движок: контекст llama готов (%lld мс) — старт загрузки mmproj",
+                 t - t_phase);
+        t_phase = t;
+        note_log(buf);
+    }
     e->mctx = mtmd_init_from_file(mmproj.c_str(), e->model, mtp);
     if (!e->mctx) {
         LOGE("mtmd init failed: %s", mmproj.c_str());
@@ -843,7 +865,14 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
 
     e->dbatch = llama_batch_ext_init(e->lctx);
 
-    note_log("движок: mmproj загружен — движок полностью готов");
+    {
+        const long long t = now_ms();
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "движок: mmproj загружен (%lld мс) — движок полностью готов, вся загрузка %lld мс",
+                 t - t_phase, t - t_init);
+        note_log(buf);
+    }
     LOGI("engine ready: n_ctx=%u n_threads=%d", cparams.n_ctx, (int) nThreads);
     return reinterpret_cast<jlong>(e);
 }
