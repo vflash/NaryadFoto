@@ -1,8 +1,16 @@
 diff --git a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
-index 57a4a56..5ed6371 100644
+index 57a4a56..abbf4f0 100644
 --- a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
 +++ b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
-@@ -649,6 +649,28 @@ static int kleidiai_collect_f32_chain(std::array<ggml_kleidiai_kernels *, GGML_K
+@@ -24,6 +24,7 @@
+ #include <climits>
+ #include <charconv>
+ #include <system_error>
++#include <thread>   // патч NaryadFoto «треды репака», см. kleidiai_pack_threads
+ #if defined(__linux__)
+ #include <asm/hwcap.h>
+ #include <dirent.h>
+@@ -649,6 +650,28 @@ static int kleidiai_collect_f32_chain(std::array<ggml_kleidiai_kernels *, GGML_K
          [&](cpu_feature mask) { return ggml_kleidiai_select_kernels_f32(mask); });
  }
  
@@ -31,7 +39,76 @@ index 57a4a56..5ed6371 100644
  static inline int64_t ggml_ne(const ggml_tensor * tensor, int dim) {
      GGML_ASSERT(dim >= 0 && dim < GGML_MAX_DIMS);
      return tensor->ne[dim];
-@@ -1493,9 +1515,24 @@ class tensor_traits : public ggml::cpu::tensor_traits {
+@@ -672,6 +695,68 @@ static void transpose_f32kxn_f16nxk(size_t n, size_t k, float * dst, const uint1
+     }
+ }
+ 
++// Патч NaryadFoto (third_party_patches/kleidiai-unpacked-fallback.patch, часть «треды репака») —
++// зачем: журнал 20.11 — загрузка модели 39.965 с, из них ~23.4 с (LM q4_0) и ~16.3 с (mmproj
++// f32/q8_0/q6_K) занимают репаки весей, идущие строго в один поток загрузчика. Упаковка — чистый
++// параллельный batch: по исходникам kleidiai-src, из которых собрана библиотека, все четыре
++// используемых на Snapdragon 8 Elite упаковщика пишут в выход независимо по панелям строк, а
++// размер панели от числа строк не зависит:
++//   • q4_0 (NEON): цикл по group_start с шагом nr продвигает rhs_packed_ptr на rhs_packed_stride;
++//   • q4_K (SME2): panel_idx пишет в rhs_packed + panel_idx * rhs_packed_stride;
++//   • q8_0 (NEON): панель [nr строк весов | суммы | масштабы | bias], размер по (k,nr,kr,sr);
++//   • f32  (SME2): блок по block_height строк пишет out = rhs_packed + block_y * строка, строка
++//                  = [bias 4 байта | данные], т.е. привязка к ОДНОЙ строке без выравнивания.
++// Формула packed_size у всех четырёх — округлённое_число_панелей × размер_панели (у f32 — просто
++// n × строка). Значит, строки одного tensor'а можно разбить на чанки и упаковать каждый в ту же
++// позицию выхода, где он стоял бы при однопоточной упаковке: результат побайтово тот же.
++// Страховки: параллелим только те четыре rhs_type, чью структуру читали; совпадение ожидаемой
++// формулы размера проверяем в рантайме и при расхождении молча пакуем одним вызовом, как раньше.
++// Мелкие веса (менее MiB) не делим: в mmproj тысячи маленьких tensor'ов — spawn нитей дороже
++// выигрыша. Поток здесь тот же, что уже гоняет kai-ядра в параллельных MUL_MAT ggml-cpu, —
++// SME-состояние (kai_commit_za) в ядрах KleidiAI рассчитано на параллельные вызовы.
++
++static int kleidiai_pack_threads(size_t bytes) {
++    if (bytes < (1u << 20)) {
++        return 1;
++    }
++    int t = 2;
++    while (bytes > ((size_t) t << 20) && t < 8) {
++        ++t;
++    }
++    const unsigned hw = std::thread::hardware_concurrency();
++    if (hw != 0 && (int) hw < t) {
++        t = (int) hw;
++    }
++    return t;
++}
++
++// Делит [0, n) на чанки по rows_per строк (последний — остаток) и пакует каждый чанк
++// [base, base+rows) в нити в out + base * out_per_row; границы чанков кратны гранулярности,
++// выбранной вызывающим. Пакет не запускается (система отказала в нитях) — false, вызывающий
++// перепакует всё целиком: упаковка идемпотентна, перетирание частичной записи безопасно.
++template <typename PackChunk>
++static bool kleidiai_pack_rows_parallel(size_t n, size_t rows_per, size_t out_per_row,
++                                        uint8_t * out, PackChunk && pack_chunk) {
++    std::vector<std::thread> ths;
++    try {
++        for (size_t base = 0; base < n; base += rows_per) {
++            ths.emplace_back(pack_chunk, base, std::min(rows_per, n - base),
++                             out + base * out_per_row);
++        }
++        for (auto & th : ths) {
++            th.join();
++        }
++    } catch (const std::system_error &) {
++        for (auto & th : ths) {
++            if (th.joinable()) {
++                th.join();
++            }
++        }
++        return false;
++    }
++    return true;
++}
++
+ class tensor_traits : public ggml::cpu::tensor_traits {
+     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+         if (op->op != GGML_OP_MUL_MAT) {
+@@ -1493,9 +1578,24 @@ class tensor_traits : public ggml::cpu::tensor_traits {
  
  public:
      int repack(struct ggml_tensor * tensor, const void * data, size_t data_size) {
@@ -59,7 +136,238 @@ index 57a4a56..5ed6371 100644
          const size_t n = tensor->ne[1];
          const size_t k = tensor->ne[0];
  
-@@ -1791,6 +1828,55 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
+@@ -1525,7 +1625,6 @@ public:
+         std::vector<int8_t> qdata;
+         std::vector<float>  scales;
+         std::vector<float>  bias;
+-        std::vector<float> row_f32;
+ 
+         if (want_q8 && slot_total > 0) {
+             qdata.resize(n * k, 0);
+@@ -1538,64 +1637,95 @@ public:
+                 if (k % QK_K != 0 || k % QK8_0 != 0) {
+                     return -1;
+                 }
+-                row_f32.resize(k);
+             }
+ 
+-            for (size_t row = 0; row < n; ++row) {
+-                const uint8_t * row_data = static_cast<const uint8_t *>(data) + row * row_stride;
+-
++            // Патч «треды репака» (зачем и разбор структуры — у kleidiai_pack_threads): строки
++            // новой q8-раскладки независимы (scales[row] и qdata[row*k + ...]), поэтому цикл ниже
++            // разбивается по нитям; временный буфер dequant — на нить, а не общий.
++            auto quant_rows = [&](size_t row_lo, size_t row_hi) {
++                std::vector<float> row_f32;
+                 if (tensor->type == GGML_TYPE_Q6_K) {
+-                    dequantize_row_q6_K(reinterpret_cast<const block_q6_K *>(row_data), row_f32.data(), k);
++                    row_f32.resize(k);
+                 }
++                for (size_t row = row_lo; row < row_hi; ++row) {
++                    const uint8_t * row_data = static_cast<const uint8_t *>(data) + row * row_stride;
+ 
+-                float max_abs = 0.0f;
+-                if (tensor->type == GGML_TYPE_Q6_K) {
+-                    for (size_t linear_idx = 0; linear_idx < k; ++linear_idx) {
+-                        max_abs = std::max(max_abs, std::fabs(row_f32[linear_idx]));
++                    if (tensor->type == GGML_TYPE_Q6_K) {
++                        dequantize_row_q6_K(reinterpret_cast<const block_q6_K *>(row_data), row_f32.data(), k);
+                     }
+-                } else {
+-                    const block_q8_0 * row_blocks = reinterpret_cast<const block_q8_0 *>(row_data);
+-                    for (size_t block = 0; block < k_blocks; ++block) {
+-                        const block_q8_0 & blk = row_blocks[block];
+-                        const float d = GGML_FP16_TO_FP32(blk.d);
+-                        for (size_t l = 0; l < QK8_0; ++l) {
+-                            const size_t linear_idx = block * QK8_0 + l;
+-                            if (linear_idx >= k) {
+-                                break;
++
++                    float max_abs = 0.0f;
++                    if (tensor->type == GGML_TYPE_Q6_K) {
++                        for (size_t linear_idx = 0; linear_idx < k; ++linear_idx) {
++                            max_abs = std::max(max_abs, std::fabs(row_f32[linear_idx]));
++                        }
++                    } else {
++                        const block_q8_0 * row_blocks = reinterpret_cast<const block_q8_0 *>(row_data);
++                        for (size_t block = 0; block < k_blocks; ++block) {
++                            const block_q8_0 & blk = row_blocks[block];
++                            const float d = GGML_FP16_TO_FP32(blk.d);
++                            for (size_t l = 0; l < QK8_0; ++l) {
++                                const size_t linear_idx = block * QK8_0 + l;
++                                if (linear_idx >= k) {
++                                    break;
++                                }
++                                const float value = d * static_cast<float>(blk.qs[l]);
++                                max_abs = std::max(max_abs, std::fabs(value));
+                             }
+-                            const float value = d * static_cast<float>(blk.qs[l]);
+-                            max_abs = std::max(max_abs, std::fabs(value));
+                         }
+                     }
+-                }
+ 
+-                float scale = max_abs > 0.0f ? max_abs / 127.0f : 0.0f;
+-                scales[row] = scale;
+-                const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
++                    float scale = max_abs > 0.0f ? max_abs / 127.0f : 0.0f;
++                    scales[row] = scale;
++                    const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
+ 
+-                if (tensor->type == GGML_TYPE_Q6_K) {
+-                    for (size_t linear_idx = 0; linear_idx < k; ++linear_idx) {
+-                        int32_t q = scale > 0.0f ? static_cast<int32_t>(std::lround(row_f32[linear_idx] * inv_scale)) : 0;
+-                        q = std::clamp(q, -127, 127);
+-                        qdata[row * k + linear_idx] = static_cast<int8_t>(q);
+-                    }
+-                } else {
+-                    const block_q8_0 * row_blocks = reinterpret_cast<const block_q8_0 *>(row_data);
+-                    for (size_t block = 0; block < k_blocks; ++block) {
+-                        const block_q8_0 & blk = row_blocks[block];
+-                        const float d = GGML_FP16_TO_FP32(blk.d);
+-                        for (size_t l = 0; l < QK8_0; ++l) {
+-                            const size_t linear_idx = block * QK8_0 + l;
+-                            if (linear_idx >= k) {
+-                                break;
+-                            }
+-                            const float value = d * static_cast<float>(blk.qs[l]);
+-                            int32_t q = scale > 0.0f ? static_cast<int32_t>(std::lround(value * inv_scale)) : 0;
++                    if (tensor->type == GGML_TYPE_Q6_K) {
++                        for (size_t linear_idx = 0; linear_idx < k; ++linear_idx) {
++                            int32_t q = scale > 0.0f ? static_cast<int32_t>(std::lround(row_f32[linear_idx] * inv_scale)) : 0;
+                             q = std::clamp(q, -127, 127);
+                             qdata[row * k + linear_idx] = static_cast<int8_t>(q);
+                         }
++                    } else {
++                        const block_q8_0 * row_blocks = reinterpret_cast<const block_q8_0 *>(row_data);
++                        for (size_t block = 0; block < k_blocks; ++block) {
++                            const block_q8_0 & blk = row_blocks[block];
++                            const float d = GGML_FP16_TO_FP32(blk.d);
++                            for (size_t l = 0; l < QK8_0; ++l) {
++                                const size_t linear_idx = block * QK8_0 + l;
++                                if (linear_idx >= k) {
++                                    break;
++                                }
++                                const float value = d * static_cast<float>(blk.qs[l]);
++                                int32_t q = scale > 0.0f ? static_cast<int32_t>(std::lround(value * inv_scale)) : 0;
++                                q = std::clamp(q, -127, 127);
++                                qdata[row * k + linear_idx] = static_cast<int8_t>(q);
++                            }
++                        }
+                     }
+                 }
++            };
++
++            const int qthreads = kleidiai_pack_threads((size_t) n * k);
++            if (qthreads > 1 && n >= (size_t) 2 * qthreads) {
++                std::vector<std::thread> ths;
++                const size_t rows_each = (n + qthreads - 1) / qthreads;
++                try {
++                    for (size_t lo = 0; lo < n; lo += rows_each) {
++                        ths.emplace_back(quant_rows, lo, std::min(rows_each, n - lo));
++                    }
++                    for (auto & th : ths) {
++                        th.join();
++                    }
++                } catch (const std::system_error &) {
++                    for (auto & th : ths) {
++                        if (th.joinable()) {
++                            th.join();
++                        }
++                    }
++                    quant_rows(0, n);   // идемпотентно: перезаписываем всё с нуля
++                }
++            } else {
++                quant_rows(0, n);
+             }
+         }
+ 
+@@ -1636,29 +1766,61 @@ public:
+ 
+             uint8_t * dst_ptr = base_ptr + aligned_cursor;
+ 
+-            if (rhs_type == GGML_TYPE_Q4_0) {
+-                struct kai_rhs_pack_qs4cxs1s0_param params;
+-                params.lhs_zero_point = 1;
+-                params.rhs_zero_point = 8;
+-                rhs_info->pack_func_ex(1, n, k, nr, kr, sr, QK4_0, 0,
+-                                       static_cast<const uint8_t *>(data), nullptr, nullptr,
+-                                       dst_ptr, 0, &params);
+-            } else if (rhs_type == GGML_TYPE_Q4_K) {
+-                rhs_info->pack_func_ex(1, n, k, nr, kr, sr, GGML_KLEIDIAI_Q4_K_BL, tensor->nb[1],
+-                                       data, nullptr, nullptr, dst_ptr, 0, nullptr);
+-            } else if (rhs_type == GGML_TYPE_Q8_0) {
+-                struct kai_rhs_pack_qsi8cx_params params;
+-                params.lhs_zero_point = 1;
+-                params.scale_multiplier = 1.0f;
+-                rhs_info->pack_func_ex(1, n, k, nr, kr, sr, 0, 0,
+-                                       qdata.data(), nullptr, scales.data(),
+-                                       dst_ptr, 0, &params);
+-            } else if (rhs_type == GGML_TYPE_F32) {
+-                rhs_info->pack_func_ex(1, n, k, nr, kr, sr, 0, tensor->nb[1],
+-                                       data, bias.data(), nullptr,
+-                                       dst_ptr, 0, nullptr);
+-            } else {
+-                continue;
++            // Патч «треды репака» (зачем и разбор структуры — у kleidiai_pack_threads):
++            // одна лямбда на диапазон строк [row_base, row_base+rows) — используется и для
++            // всего tensor'а целиком, и для чанков, которые нити пакуют в панели выхода.
++            // Аргументы pack_func_ex — те же, что в исходном коде, только указатели сдвинуты
++            // на начало чанка (вход — по nb[1] для q4_0/q4_K/f32 и по k для q8_0, scales и
++            // bias — по одной величине на строку).
++            auto pack_rows = [&](size_t row_base, size_t rows, uint8_t * dst) {
++                if (rhs_type == GGML_TYPE_Q4_0) {
++                    struct kai_rhs_pack_qs4cxs1s0_param params;
++                    params.lhs_zero_point = 1;
++                    params.rhs_zero_point = 8;
++                    rhs_info->pack_func_ex(1, rows, k, nr, kr, sr, QK4_0, 0,
++                                           static_cast<const uint8_t *>(data) + row_base * tensor->nb[1],
++                                           nullptr, nullptr, dst, 0, &params);
++                } else if (rhs_type == GGML_TYPE_Q4_K) {
++                    rhs_info->pack_func_ex(1, rows, k, nr, kr, sr, GGML_KLEIDIAI_Q4_K_BL, tensor->nb[1],
++                                           static_cast<const uint8_t *>(data) + row_base * tensor->nb[1],
++                                           nullptr, nullptr, dst, 0, nullptr);
++                } else if (rhs_type == GGML_TYPE_Q8_0) {
++                    struct kai_rhs_pack_qsi8cx_params params;
++                    params.lhs_zero_point = 1;
++                    params.scale_multiplier = 1.0f;
++                    rhs_info->pack_func_ex(1, rows, k, nr, kr, sr, 0, 0,
++                                           qdata.data() + row_base * k, nullptr, scales.data() + row_base,
++                                           dst, 0, &params);
++                } else if (rhs_type == GGML_TYPE_F32) {
++                    rhs_info->pack_func_ex(1, rows, k, nr, kr, sr, 0, tensor->nb[1],
++                                           static_cast<const uint8_t *>(data) + row_base * tensor->nb[1],
++                                           bias.data() + row_base, nullptr, dst, 0, nullptr);
++                } else {
++                    GGML_ABORT("kleidiai pack_rows: unsupported rhs_type");
++                }
++            };
++
++            // Деление строк разрешаем только при сошшедшейся формуле выходного размера
++            // («панелей × панель», для f32 — «строк × строка»): иначе — прежний один вызов.
++            bool packed_parallel = false;
++            const int nthreads = kleidiai_pack_threads(packed_size);
++            if (nthreads > 1) {
++                const size_t panel_bytes = rhs_info->packed_size_ex(nr, k, nr, kr, block_len);
++                if (panel_bytes != 0 && panel_bytes % nr == 0) {
++                    // гранулярность границ: панельные раскладки требуют кратности nr, f32 пишет построчно
++                    const size_t gran = rhs_type == GGML_TYPE_F32 ? 1 : nr;
++                    const bool layout_matches = rhs_type == GGML_TYPE_F32
++                        ? (packed_size == n * (panel_bytes / nr))
++                        : (packed_size == ((n + nr - 1) / nr) * panel_bytes);
++                    if (layout_matches && n >= 2 * gran) {
++                        const size_t rows_per = ((n + nthreads - 1) / nthreads + gran - 1) / gran * gran;
++                        packed_parallel = kleidiai_pack_rows_parallel(
++                            n, rows_per, panel_bytes / nr, dst_ptr, pack_rows);
++                    }
++                }
++            }
++            if (!packed_parallel) {
++                pack_rows(0, n, dst_ptr);
+             }
+ 
+             header->offsets[header->slot_count] = aligned_cursor;
+@@ -1791,6 +1953,55 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
  namespace ggml::cpu::kleidiai {
  class extra_buffer_type : ggml::cpu::extra_buffer_type {
      bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
@@ -115,7 +423,7 @@ index 57a4a56..5ed6371 100644
          // GET_ROWS needs the original weights in a native buffer.
          if (op->op != GGML_OP_MUL_MAT) {
              return false;
-@@ -1858,6 +1944,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+@@ -1858,6 +2069,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
      ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
          if (op->op == GGML_OP_MUL_MAT) {
              if (op->src[0]->buffer && op->src[0]->buffer->buft->context == this) {
