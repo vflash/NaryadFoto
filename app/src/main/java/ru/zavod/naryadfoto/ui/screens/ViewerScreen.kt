@@ -213,11 +213,29 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                     )
                 }
                 Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
-                    Text(
-                        photo.label ?: "",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                    )
+                    // Описание («Сохранить в описание» кладёт туда весь
+                    // «подробный» результат) раньше рисовался целиком без
+                    // ограничения: сотни строк поднимали нижнюю колонку до
+                    // самого верха, у снимка с weight(1f) не оставалось
+                    // высоты — фото видно только сверху (жалоба 19.11).
+                    // Полоса описания теперь прокручивается и занимает
+                    // максимум треть экрана; всё фото под ней остаётся.
+                    val label = photo.label?.trim().orEmpty()
+                    if (label.isNotEmpty()) {
+                        Column(
+                            Modifier.fillMaxWidth().heightIn(max = 140.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            Text(
+                                label,
+                                style = if (label.length <= 80)
+                                    MaterialTheme.typography.titleMedium
+                                else
+                                    MaterialTheme.typography.bodyMedium,
+                                color = Color.White,
+                            )
+                        }
+                    }
                     Text(
                         "${formatDateTime(photo.capturedAt)}   •   ${page + 1} из ${photos.size}",
                         style = MaterialTheme.typography.bodySmall,
