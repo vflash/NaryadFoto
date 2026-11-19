@@ -811,6 +811,13 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     cparams.n_seq_max = 1;
     cparams.n_threads = nThreads;
     cparams.n_threads_batch = nThreads;
+    // НАРЯДФОТО (сборка 32): Flash Attention языковой модели ВЫКЛЮЧЕН (по умолчанию AUTO, а AUTO
+    // resolving в ENABLED — llama-context.cpp:4486). Журнал 19.11 22:50, «подробно»: генерация
+    // 565 с на 489 токенов = 1.15 ток/с против 4.3 в «кратко». Причина на уровне кода: с 512 токенов
+    // KV ggml-cpu переводит FA-декод на путь split_kv (ops.cpp:9441, neq1==1 && nek1>=512) — он
+    // вчетверо медленнее однопроходного. Для 2B-модели на CPU FA не нужен: без него внимание
+    // считают специализированные KQ_8x8-микрокерна, проверенные сборками 1–29 на 4.3 ток/с.
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.abort_callback = abort_cb;
     cparams.abort_callback_data = &e->cancel;
 
@@ -831,6 +838,14 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
 
     mtmd_context_params mtp = mtmd_context_params_default();
     mtp.use_gpu = false;
+    // НАРЯДФОТО (сборка 32): и в vision-кодировщике EXPERIMENT выключен Flash Attention
+    // (по умолчанию AUTO → ENABLED, журнал пишет «warmup: flash attention is enabled»).
+    // Замер журнала 19.11 22:50: FA шести слоёв attention = 25 с из 43 с кодировщика (432 токена)
+    // и 115 с из 153 (910 токенов) — 0.09 GFLOPS, в разы медленнее MUL_MAT'ов того же профиля;
+    // патч сборки 30 (K/V без f16-каста) дал лишь −8%. Без FA mtmd строит обычный путь
+    // MUL_MAT→Softmax→MUL_MAT (else-ветка build_attn в mtmd-graph.cpp) — тем же simd_gemm-путём,
+    // каким бегут быстрые MUL_MAT. Если кодировщик ускорится — оставляем, патч 30 простаивает.
+    mtp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     mtp.print_timings = false;
     mtp.n_threads = nThreads;
     mtp.progress_callback = mtmd_prog;
@@ -1124,6 +1139,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
                  (long long) e->st_itok.load(), (long long) e->st_ptok.load(), (long long) e->st_gtok.load());
         note_log(zamer);
     }
+    // НАРЯДФОТО (сборка 32): снимок памяти по окончании распознавания — «подробно» генерирует
+    // 565 с на 489 токенов; строка отличит деградацию из-за нехватки памяти/compression от
+    // медленного пути расчёта.
+    journal_mem_fd(g_journal_fd, "движок: память после распознавания:");
 
     if (e->cancel.load()) {
         note_log("распознавание: прервано — флаг отмены взведён");

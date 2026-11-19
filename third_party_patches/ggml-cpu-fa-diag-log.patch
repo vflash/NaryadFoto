@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 7c25427..a6ad8ff 100644
+index 7c25427..62a37ad 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -9483,6 +9508,36 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -9483,6 +9508,38 @@ static void ggml_compute_forward_flash_attn_ext_f16(
  #endif
          use_tiled &= (DV % f32_epr == 0);
  #endif
@@ -10,10 +10,12 @@ index 7c25427..a6ad8ff 100644
 +        // 0.085 GFLOPS — в десятки раз медленнее даже скалярного кода. Строка ниже покажет,
 +        // каким путём пошёл узел (tiled/one_chunk), число потоков и скомпилирована ли NEON-
 +        // ветка simd_gemm в этом файле (f16-каст K/V из mtmd тут же меняет судьбу тайловой
-+        // раскладки). Печатается для двух первых вызовов, дальше молчит.
++        // раскладки). Журнал 19.11 22:50: две строки бюджета съели 10-токенные чанки ЯЗЫКОВОЙ
++        // модели (DK=128, N=10) — вызовы кодировщика остались без строки. Фильтр N>=32 (строки запроса)
++        // пропускает мелкую ЛМ-разминку; не более 4 строк, дальше молчит.
 +        {
 +            static int fa_dbg_count = 0;
-+            if (fa_dbg_count < 2) {
++            if (fa_dbg_count < 4 && N >= 32) {
 +                fa_dbg_count++;
 +#ifdef GGML_SIMD
 +                const int fa_simd_built = 1;
