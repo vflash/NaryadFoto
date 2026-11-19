@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -404,8 +405,16 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             onDismissRequest = { aiStage = "idle" },
             title = { Text("Результат распознавания") },
             text = {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // служебная строка замеров — первой: её видно без прокрутки,
+                // прокручиваем всю колонку с ограничением высоты: длинный
+                // «подробный» ответ раньше съедал всё окно — текст заполнял
+                // его целиком, а кнопки под ним и прокрутка куда-то делись
+                // (у Text с вертикальной прокруткой внутри Column без cap
+                // viewport равен содержимому, крутить нечему)
+                Column(
+                    Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    // служебная строка замеров — первой: она сразу вверху,
                     // а кнопка копирует её вместе с версией APK одним движением
                     graph.ai.lastStats?.let { stats ->
                         Text(
@@ -423,7 +432,6 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
                     Text(
                         aiText,
                         style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
                     )
                     // журнал движка: какие ускоряющие ядра реально выбрал движок —
                     // по нему видно, включилось ли ускорение снимков или нет
@@ -468,7 +476,12 @@ fun ViewerScreen(graph: AppGraph, nav: NavController, photoId: Long) {
             onDismissRequest = { aiStage = "idle" },
             title = { Text("ИИ") },
             text = {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // то же, что в окне результата: сообщение (бывают длинные
+                // замеры после отмены) крутится целиком, а не режется по краю
+                Column(
+                    Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(aiMsg!!)
                     // журнал движка после отмены: видно, какие ядра движок выбрал
                     // для ускорения снимков, даже не дожидаясь результата
@@ -544,7 +557,7 @@ private fun AiPromptDialog(
         title = { Text(if (isResult) "Запрос к ИИ — показание прибора" else "Запрос к ИИ — лист наряда") },
         text = {
             Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Row(
