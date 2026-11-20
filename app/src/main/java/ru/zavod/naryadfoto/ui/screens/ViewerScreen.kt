@@ -577,6 +577,12 @@ private fun AiPromptDialog(
         if ((text == defaultShort || text == defaultFull) && recent.isNotEmpty()) {
             text = recent.first().text
         }
+        // ловушка из журнала 20.11 23:51: поле предзаполнилось подробным запросом
+        // прошлого «полосного» прогона, переключатель по умолчанию выключен —
+        // прогон прошёл «кратко» (снимок 432 токена, потолок 96) с запросом на
+        // полный текст: «текст не распознал совсем». Подробный запрос сам
+        // включает подробный режим — пользователю не нужно догадываться.
+        if (isFullModePrompt(text, defaultFull)) full = true
         savedList = graph.dao.savedPrompts(photo.kind)
         historyList = recent
     }
@@ -625,7 +631,10 @@ private fun AiPromptDialog(
                     builtin.forEach { preset ->
                         PromptRow(
                             label = preset.title,
-                            onPick = { text = preset.text },
+                            onPick = {
+                                text = preset.text
+                                if (isFullModePrompt(preset.text, defaultFull)) full = true
+                            },
                             onDelete = null,
                         )
                     }
@@ -635,7 +644,10 @@ private fun AiPromptDialog(
                     savedList.forEach { row ->
                         PromptRow(
                             label = row.text,
-                            onPick = { text = row.text },
+                            onPick = {
+                                text = row.text
+                                if (isFullModePrompt(row.text, defaultFull)) full = true
+                            },
                             onDelete = {
                                 scope.launch {
                                     graph.dao.deletePrompt(row.id)
@@ -650,7 +662,10 @@ private fun AiPromptDialog(
                     historyList.forEach { row ->
                         PromptRow(
                             label = row.text,
-                            onPick = { text = row.text },
+                            onPick = {
+                                text = row.text
+                                if (isFullModePrompt(row.text, defaultFull)) full = true
+                            },
                             onDelete = {
                                 scope.launch {
                                     graph.dao.deletePrompt(row.id)
@@ -679,6 +694,15 @@ private fun AiPromptDialog(
         },
     )
 }
+
+/**
+ * Запрос «подробного» вида: с полосной преамбулой (его записывает история после
+ * «полосного» прогона) или встроенный запрос полного текста. Такой запрос в поле
+ * сам включает подробный режим: в «кратко» у него нет шансов — потолок 96 токенов
+ * и мелкий снимок, журнал 20.11 23:51 («текст не распознал совсем»).
+ */
+private fun isFullModePrompt(text: String, defaultFull: String): Boolean =
+    text.startsWith(AiEngine.STRIP_PREAMBLE) || text == defaultFull
 
 /** Строка выбора запроса: текст целиком не показываем, только первая строка. */
 @Composable
