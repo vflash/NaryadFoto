@@ -766,6 +766,22 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     pin_to_big_cores(g_want_threads);
 
     ggml_backend_load_all();
+    // НАРЯДФОТО (сборка 39): последняя попытка — Vulkan GPU (согласие пользователя
+    // получено; CPU-путь упёрся в потолок, сборки 33–38). Перечисляем устройства,
+    // которые движок зарегистрировал: журнал обязан показать, что есть в телефоне
+    // и что выбрано. Если GPU открылся — пробуем все слои модели и кодировщик
+    // снимка на нём; любая неудача инициализации — откат на прежний CPU-путь.
+    ggml_backend_dev_t gpu_dev = nullptr;
+    {
+        std::string devs;
+        for (size_t i = 0, n = ggml_backend_dev_count(); i < n; i++) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (!devs.empty()) devs += ", ";
+            devs += ggml_backend_dev_name(d);
+            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU && !gpu_dev) gpu_dev = d;
+        }
+        note_log("движок: устройства движка: " + (devs.empty() ? std::string("нет") : devs));
+    }
     mtmd_helper_log_set(log_to_logcat, nullptr);
     // kleidiai печатает выбор ускоряющих ядер через собственный ggml-логгер —
     // без него эти строки не попадут ни в logcat, ни в журнал для копирования
@@ -791,28 +807,8 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     e->cancel = false;
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0;
     mparams.progress_callback = progress_allow;
     mparams.progress_callback_user_data = &e->cancel;
-
-    e->model = llama_model_load_from_file(model.c_str(), mparams);
-    if (!e->model) {
-        LOGE("model load failed: %s", model.c_str());
-        g_init_error = "файл модели не открылся или повреждён — качни модель заново";
-        delete e;
-        return 0;
-    }
-    // фазовые метки: при тихом вылете хвост журнала точно скажет, на каком шаге встал процесс
-    {
-        const long long t = now_ms();
-        char buf[192];
-        snprintf(buf, sizeof(buf),
-                 "движок: веса модели в памяти — строим контекст llama (веса+репак %lld мс)",
-                 t - t_phase);
-        t_phase = t;
-        note_log(buf);
-    }
-    journal_mem_fd(g_journal_fd, "движок: память после весов, до контекста:");
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = 4096;
@@ -833,13 +829,60 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     cparams.abort_callback = abort_cb;
     cparams.abort_callback_data = &e->cancel;
 
-    e->lctx = llama_init_from_model(e->model, cparams);
-    if (!e->lctx) {
-        LOGE("llama context init failed");
-        g_init_error = "не хватило ОЗУ для контекста модели — закрой другие приложения";
-        llama_model_free(e->model);
-        delete e;
-        return 0;
+    // НАРЯДФОТО (сборка 39): две попытки инициализации — сначала GPU (если
+    // телефон открыл Vulkan-устройство), затем прежний проверенный CPU-путь.
+    // Любая неудача на GPU (веса не легли / контекст не построился) — освободить
+    // созданное и повторить на CPU: Vulkan на Adreno может оказаться нерабочим,
+    // приложение от этого не должно ломаться. Журнал различает все исходы.
+    for (int attempt = 0; attempt < 2; attempt++) {
+        const bool use_gpu = (attempt == 0 && gpu_dev != nullptr);
+        mparams.n_gpu_layers = use_gpu ? -1 : 0;
+
+        e->model = llama_model_load_from_file(model.c_str(), mparams);
+        if (!e->model) {
+            if (use_gpu) {
+                note_log("движок: веса не легли на GPU — откат на CPU");
+                continue;
+            }
+            LOGE("model load failed: %s", model.c_str());
+            g_init_error = "файл модели не открылся или повреждён — качни модель заново";
+            delete e;
+            return 0;
+        }
+        // фазовые метки: при тихом вылете хвост журнала точно скажет, на каком шаге встал процесс
+        {
+            const long long t = now_ms();
+            char buf[192];
+            snprintf(buf, sizeof(buf),
+                     "движок: веса модели в памяти — строим контекст llama (веса+репак %lld мс)",
+                     t - t_phase);
+            t_phase = t;
+            note_log(buf);
+        }
+        journal_mem_fd(g_journal_fd, "движок: память после весов, до контекста:");
+
+        e->lctx = llama_init_from_model(e->model, cparams);
+        if (!e->lctx) {
+            llama_model_free(e->model);
+            e->model = nullptr;
+            if (use_gpu) {
+                note_log("движок: контекст не построился на GPU — откат на CPU");
+                continue;
+            }
+            LOGE("llama context init failed");
+            g_init_error = "не хватило ОЗУ для контекста модели — закрой другие приложения";
+            delete e;
+            return 0;
+        }
+        if (use_gpu) {
+            note_log(("движок: режим — все слои и кодировщик снимка на GPU: " +
+                      std::string(ggml_backend_dev_name(gpu_dev))).c_str());
+        } else if (attempt == 1) {
+            note_log("движок: режим — CPU (после неудачи на GPU)");
+        } else {
+            note_log("движок: режим — CPU (GPU не найден)");
+        }
+        break;
     }
     char cpnote[160];
     snprintf(cpnote, sizeof(cpnote),
@@ -849,7 +892,11 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     e->vocab = llama_model_get_vocab(e->model);
 
     mtmd_context_params mtp = mtmd_context_params_default();
-    mtp.use_gpu = false;
+    // НАРЯДФОТО (сборка 39): кодировщик снимка следует за моделью: если веса
+    // легли на GPU — mtmd сам выбирает GPU-устройство (mtmd_select_device);
+    // на CPU — как прежде (патч mtmd-kleidiai-buft срабатывает только на CPU-
+    // буфере, на GPU-пути он бездействует, weights идут в Vulkan-буферы).
+    mtp.use_gpu = (mparams.n_gpu_layers != 0);
     // НАРЯДФОТО (сборка 33): vision-кодировщик снова с Flash Attention по умолчанию (AUTO →
     // ENABLED). Эксперимент сборки 32 (DISABLED) ПРОВАЛЕН: обычный путь MUL_MAT→Softmax→MUL_MAT
     // оказался МЕДЛЕННЕЕ FA — кодировщик 43→61 с при 432 токенах и 153→229 с при 910
