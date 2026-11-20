@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>  // mincore — «страница в памяти?», системный вызов, безопасен во время вылета
+#include <sys/stat.h>  // stat — размеры файлов весов для ворот памяти GPU-попытки (сборка 40)
 #include <unistd.h>
 #include <ucontext.h>  // регистры в момент сигнала (PC/LR) для разбора вылета
 
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>  // atoi/atol — разбор метки уровня GPU (сборка 40)
 #include <cstring>
 #include <cmath>
 #include <cstdio>
@@ -94,17 +96,31 @@ struct lib_base {
     unsigned long long base;  // куда загрузчик отобразил библиотеку
     unsigned long long size;  // сколько адресов занимает
 };
-lib_base g_libs[8];
+lib_base g_libs[24];  // сборка 40: место под драйверные либы (libvulkan, Adreno) —
+                      // вылет 39-й сборки, похоже, внутри драйвера, и его адрес надо
+                      // расшифровывать именем драйверной либы, а не молчать
 int g_nlibs = 0;
 size_t (*g_unw_backtrace)(void ** , size_t) = nullptr;  // раскрутка стека из bionic (Android 13+)
+
+// сборка 40: прежний обработчик SIGSEGV (ART/debuggerd) — свой обработчик пишет дамп
+// только явно нативным вылетам, остальные молча возвращают сигнал системе
+struct sigaction g_prev_segv;
+bool g_segv_prev_installed = false;
 
 int record_lib_cb(struct dl_phdr_info * info, size_t /*size*/, void * /*data*/) {
     const char * name = info->dlpi_name;
     if (!name || !name[0]) return 0;
     const char * bn = strrchr(name, '/');
     bn = bn ? bn + 1 : name;
-    if (strcmp(bn, "libnaryadai.so") != 0 && strcmp(bn, "libc.so") != 0 &&
-        strcmp(bn, "libart.so") != 0) return 0;
+    // сборка 40: к своим либам добавляем Vulkan-драйвер: молчаливый вылет 39-й сборки
+    // (SIGSEGV раньше не перехватывался) мог встать в драйвере Adreno — адрес вылета
+    // должен расшифровываться именем драйверной либы
+    const bool keep = strcmp(bn, "libnaryadai.so") == 0 || strcmp(bn, "libc.so") == 0 ||
+                      strcmp(bn, "libart.so") == 0 || strcmp(bn, "libvulkan.so") == 0 ||
+                      strncmp(bn, "libadreno", 9) == 0 || strncmp(bn, "libllvm", 7) == 0;
+    if (!keep) return 0;
+    for (int i = 0; i < g_nlibs; ++i)
+        if (strcmp(g_libs[i].name, bn) == 0) return 0;  // повторный вызов не дублирует
     if (g_nlibs >= (int) (sizeof(g_libs) / sizeof(g_libs[0]))) return 0;
     lib_base & lb = g_libs[g_nlibs++];
     strncpy(lb.name, bn, sizeof(lb.name) - 1);
@@ -347,6 +363,32 @@ std::atomic<bool> g_crash_dumping{false};
 std::atomic<bool> g_crash_dump_done{false};
 
 void crash_handler(int sig, siginfo_t * info, void * uc_v) {
+    // сборка 40: SIGSEGV раньше сюда не доходил (им заведует ART: на Java null-проверках
+    // процесс встаёт именно этим сигналом и продолжает работу с NullPointerException).
+    // Молчаливый вылет 39-й сборки при загрузке на GPU — либо SIGKILL (система убила за
+    // память; неуловим, его объяснит метка уровня GPU в журнале), либо SIGSEGV внутри
+    // драйвера Adreno. Теперь SIGSEGV тоже приходит сюда, но дамп пишем только явно
+    // нативным вылетам: PC внутри нашей либы ИЛИ адрес сбоя далеко от нуля (Java
+    // null-проверки встают у нуля). Остальные молча возвращаем прежнему обработчику —
+    // Java-исключения и системные tombstone работают как прежде.
+    if (sig == SIGSEGV) {
+        auto * uc = static_cast<ucontext_t *>(uc_v);
+        const unsigned long long pc = uc ? (unsigned long long) uc->uc_mcontext.pc : 0ull;
+        const bool native_looking = in_engine_lib(pc) ||
+                                    (uintptr_t) info->si_addr >= 0x10000ull;
+        if (!native_looking) {
+            if (g_segv_prev_installed) {
+                sigaction(SIGSEGV, &g_prev_segv, nullptr);
+            } else {
+                struct sigaction dfl0;
+                memset(&dfl0, 0, sizeof(dfl0));
+                dfl0.sa_handler = SIG_DFL;
+                sigaction(SIGSEGV, &dfl0, nullptr);
+            }
+            raise(SIGSEGV);
+            return;
+        }
+    }
     if (g_crash_dumping.exchange(true)) {
         if (g_journal_path[0]) {
             int fd = open(g_journal_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
@@ -426,11 +468,13 @@ void crash_handler(int sig, siginfo_t * info, void * uc_v) {
         }
     }
     g_crash_dump_done = true;  // ожидающие потоки из защиты выше могут отпускать
-    // отдаём смерть обычному обработчику, чтобы ОС отработала вылет как обычно
-    struct sigaction dfl;
-    memset(&dfl, 0, sizeof(dfl));
-    dfl.sa_handler = SIG_DFL;
-    sigaction(sig, &dfl, nullptr);
+    // отдаём смерть обычному обработчику, чтобы ОС отработала вылет как обычно;
+    // для SIGSEGV — прежнему (ART/debuggerd), чтобы tombstone остался как прежде
+    struct sigaction back;
+    memset(&back, 0, sizeof(back));
+    back.sa_handler = SIG_DFL;
+    if (sig == SIGSEGV && g_segv_prev_installed) back = g_prev_segv;
+    sigaction(sig, &back, nullptr);
     raise(sig);
 }
 
@@ -751,6 +795,74 @@ bool pin_to_big_cores(int want) {
     return true;
 }
 
+// ─── сборка 40: уровни GPU и метка уровня ───
+// Вылет 39-й сборки: журнал оборвался на первой выгрузке весов в Vulkan (после строк
+// инициализации CPU-бэкенда, до сводки размеров буферов), блока «НАТИВНЫЙ ВЫЛЕТ» нет —
+// значит процесс убила система (SIGKILL за память, неуловим) или драйвер (SIGSEGV,
+// который раньше не перехватывался). Чтобы приложение не вылетало по кругу, перед каждой
+// GPU-попыткой пишем метку «attempt N» в файл gpu_state (папка модели), после полной
+// готовности движка — «start N». Процесс умерли посреди попытки — следующий запуск видит
+// «attempt N» и начинает с уровня N-1. Уровни:
+//   3 — все слои модели + кодировщик снимка на GPU (как в 39-й сборке);
+//   2 — кодировщик снимка на GPU, слои модели на CPU (меньше GPU-памяти, а кодировщик —
+//       самая долгая часть прежнего CPU-пути: ~164 с против нескольких секунд на GPU);
+//   1 — прежний проверенный CPU-путь (сборок 33–38).
+// Метка уровень только понижает; чтобы движок снова попробовал GPU — удалить файл
+// gpu_state (об этом говорит строка журнала).
+int read_gpu_tier(bool & crashed_last) {
+    crashed_last = false;
+    if (!g_journal_path[0]) return 3;
+    const char * slash = strrchr(g_journal_path, '/');
+    if (!slash) return 3;
+    char path[512];
+    snprintf(path, sizeof(path), "%.*s/gpu_state", (int) (slash - g_journal_path), g_journal_path);
+    FILE * f = fopen(path, "r");
+    if (!f) return 3;  // метки нет — свежая установка, пробуем максимальный уровень
+    char buf[64] = {0};
+    const bool got = fgets(buf, sizeof(buf), f);
+    fclose(f);
+    if (!got) return 3;
+    int tier = 0;
+    if (strncmp(buf, "attempt ", 8) == 0) { tier = atoi(buf + 8); crashed_last = tier >= 1; }
+    else if (strncmp(buf, "start ", 6) == 0) tier = atoi(buf + 6);
+    if (tier < 1 || tier > 3) return 3;
+    return tier;
+}
+
+void write_gpu_state(const char * state, int tier) {
+    if (!g_journal_path[0]) return;
+    const char * slash = strrchr(g_journal_path, '/');
+    if (!slash) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%.*s/gpu_state", (int) (slash - g_journal_path), g_journal_path);
+    FILE * f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%s %d\n", state, tier);
+    fclose(f);
+}
+
+// MemAvailable в КиБ (0 и меньше — не удалось прочитать)
+long mem_available_kb() {
+    int fd = open("/proc/meminfo", O_RDONLY);
+    if (fd < 0) return -1;
+    static char buf[4096];
+    const long n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    const char * p = strstr(buf, "MemAvailable:");
+    if (!p) return -1;
+    p += strlen("MemAvailable:");
+    while (*p == ' ' || *p == '\t') ++p;
+    return atol(p);
+}
+
+long file_mb(const char * path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    return (long) (st.st_size / (1024 * 1024));
+}
+
 int g_want_threads = 4; // задаётся в nativeInit, повторяет в nativeRecognize
 
 } // namespace
@@ -781,6 +893,13 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
             if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU && !gpu_dev) gpu_dev = d;
         }
         note_log("движок: устройства движка: " + (devs.empty() ? std::string("нет") : devs));
+    }
+    if (gpu_dev) {
+        // сборка 40: инициализация Vulkan загрузила драйверные либы (libvulkan, Adreno) —
+        // дописываем их базовые адреса (вылет в драйвере должен расшифровываться именем
+        // либы) и замеряем память сразу после инициализации драйвера
+        record_lib_bases();
+        journal_mem_fd(g_journal_fd, "движок: память после инициализации Vulkan:");
     }
     mtmd_helper_log_set(log_to_logcat, nullptr);
     // kleidiai печатает выбор ускоряющих ядер через собственный ggml-логгер —
@@ -829,19 +948,61 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     cparams.abort_callback = abort_cb;
     cparams.abort_callback_data = &e->cancel;
 
-    // НАРЯДФОТО (сборка 39): две попытки инициализации — сначала GPU (если
-    // телефон открыл Vulkan-устройство), затем прежний проверенный CPU-путь.
-    // Любая неудача на GPU (веса не легли / контекст не построился) — освободить
-    // созданное и повторить на CPU: Vulkan на Adreno может оказаться нерабочим,
-    // приложение от этого не должно ломаться. Журнал различает все исходы.
-    for (int attempt = 0; attempt < 2; attempt++) {
-        const bool use_gpu = (attempt == 0 && gpu_dev != nullptr);
-        mparams.n_gpu_layers = use_gpu ? -1 : 0;
+    // НАРЯДФОТО (сборка 40): лестница уровней GPU вместо одной попытки (см. комментарий
+    // у read_gpu_tier). 39-я сборка на этом телефоне оборвалась при выгрузке весов в
+    // Vulkan; перед GPU-попыткой ставится метка в файл gpu_state, и если запуск после
+    // неё сорвался — следующий запуск сам понижает уровень: 3 = все слои + кодировщик
+    // на GPU → 2 = только кодировщик на GPU (самая медленная часть на CPU) → 1 = CPU.
+    // Ворота памяти: у Adreno видеопамять — обычная системная ОЗУ (UMA), а вылет 39-й
+    // похож на убийство за память; при явном дефиците GPU-попытку не начинаем вовсе.
+    const long lm_mb = file_mb(model.c_str());
+    const long mm_mb = file_mb(mmproj.c_str());
+    {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "движок: размеры весов: модель %ld MiB, mmproj %ld MiB",
+                 lm_mb, mm_mb);
+        note_log(buf);
+    }
+    bool crashed_last = false;
+    int start_tier = read_gpu_tier(crashed_last);
+    if (gpu_dev == nullptr) {
+        start_tier = 1;  // Vulkan-устройства в телефоне нет — лестница не нужна
+    } else if (crashed_last) {
+        const int lower = start_tier > 1 ? start_tier - 1 : 1;
+        char buf[288];
+        snprintf(buf, sizeof(buf),
+                 "движок: прошлый запуск оборвался на GPU-уровне %d — понижаю до уровня %d "
+                 "(метка уровня: файл gpu_state в папке модели, удали его, чтобы снова попробовать GPU)",
+                 start_tier, lower);
+        note_log(buf);
+        start_tier = lower;
+    }
+    bool mtmd_gpu = false;
+    for (int tier = start_tier; tier >= 1; tier--) {
+        const bool lm_gpu = (tier == 3);   // слои языковой модели на GPU
+        const bool mm_gpu = (tier >= 2);   // кодировщик снимка (mtmd) на GPU
+        if (mm_gpu) {
+            const long RESERVE_MB = 800;  // стейджинг выгрузки весов + оверхед драйвера + процесс
+            const long need = mm_mb + (lm_gpu ? lm_mb : 0) + RESERVE_MB;
+            const long avail = mem_available_kb() / 1024;
+            if (avail >= 0 && need > avail) {
+                char buf[224];
+                snprintf(buf, sizeof(buf),
+                         "движок: GPU-уровень %d требует ~%ld MiB свободной памяти, сейчас ~%ld MiB — пропускаю попытку",
+                         tier, need, avail);
+                note_log(buf);
+                continue;
+            }
+            write_gpu_state("attempt", tier);  // метка ДО попытки: вылет не успеет её стереть
+        }
+        mparams.n_gpu_layers = lm_gpu ? -1 : 0;
 
         e->model = llama_model_load_from_file(model.c_str(), mparams);
         if (!e->model) {
-            if (use_gpu) {
-                note_log("движок: веса не легли на GPU — откат на CPU");
+            if (tier > 1) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "движок: веса не легли на уровне %d — понижаю уровень", tier);
+                note_log(buf);
                 continue;
             }
             LOGE("model load failed: %s", model.c_str());
@@ -865,8 +1026,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
         if (!e->lctx) {
             llama_model_free(e->model);
             e->model = nullptr;
-            if (use_gpu) {
-                note_log("движок: контекст не построился на GPU — откат на CPU");
+            if (tier > 1) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "движок: контекст не построился на уровне %d — понижаю уровень", tier);
+                note_log(buf);
                 continue;
             }
             LOGE("llama context init failed");
@@ -874,14 +1037,19 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
             delete e;
             return 0;
         }
-        if (use_gpu) {
+        mtmd_gpu = mm_gpu;
+        if (tier == 3) {
             note_log(("движок: режим — все слои и кодировщик снимка на GPU: " +
                       std::string(ggml_backend_dev_name(gpu_dev))).c_str());
-        } else if (attempt == 1) {
-            note_log("движок: режим — CPU (после неудачи на GPU)");
+        } else if (tier == 2) {
+            note_log(("движок: режим — кодировщик снимка на GPU (" +
+                      std::string(ggml_backend_dev_name(gpu_dev)) + "), слои модели на CPU").c_str());
+        } else if (start_tier > 1) {
+            note_log("движок: режим — CPU (после неудач на GPU)");
         } else {
             note_log("движок: режим — CPU (GPU не найден)");
         }
+        if (gpu_dev != nullptr) write_gpu_state("start", tier);  // уровень закреплён до следующего запуска
         break;
     }
     char cpnote[160];
@@ -896,7 +1064,9 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     // легли на GPU — mtmd сам выбирает GPU-устройство (mtmd_select_device);
     // на CPU — как прежде (патч mtmd-kleidiai-buft срабатывает только на CPU-
     // буфере, на GPU-пути он бездействует, weights идут в Vulkan-буферы).
-    mtp.use_gpu = (mparams.n_gpu_layers != 0);
+    // Сборка 40: уровень 2 лестницы — кодировщик на GPU при слоях модели на CPU,
+    // поэтому решение берётся из выбранного уровня (mtmd_gpu), а не из n_gpu_layers.
+    mtp.use_gpu = mtmd_gpu;
     // НАРЯДФОТО (сборка 33): vision-кодировщик снова с Flash Attention по умолчанию (AUTO →
     // ENABLED). Эксперимент сборки 32 (DISABLED) ПРОВАЛЕН: обычный путь MUL_MAT→Softmax→MUL_MAT
     // оказался МЕДЛЕННЕЕ FA — кодировщик 43→61 с при 432 токенах и 153→229 с при 910
@@ -1360,6 +1530,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeSetPaths(JNIEnv * env, jobject /*thiz*/,
         for (int s : {SIGABRT, SIGBUS, SIGILL, SIGFPE}) {  // GGML_ASSERT -> abort -> SIGABRT
             sigaction(s, &sa, nullptr);
         }
+        // сборка 40: SIGSEGV ставим с сохранением прежнего обработчика (ART/debuggerd);
+        // сам обработчик решает — писать дамп (явно нативный вылет) или молча вернуть
+        // сигнал системе (Java null-проверки). См. комментарий в начале crash_handler.
+        if (sigaction(SIGSEGV, &sa, &g_prev_segv) == 0) g_segv_prev_installed = true;
         // проверка ggml_assert падает в abort(), а её текст пишет только в stderr —
         // на телефоне он никуда не доходит, и вылет выглядит «немаем»: сигнал 6 без
         // единой строки. Ставим свой колбэк ggml: перед abort() сообщение (файл,
