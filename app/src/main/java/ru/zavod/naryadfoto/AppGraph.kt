@@ -9,5 +9,4 @@ import ru.zavod.naryadfoto.data.PhotoRepo
 class AppGraph(context: Context) {
     val dao: AppDao = AppDb.get(context.applicationContext).dao()
     val repo: PhotoRepo = PhotoRepo(context.applicationContext, dao)
-    val ai: AiEngine = AiEngine(context.applicationContext)
 }

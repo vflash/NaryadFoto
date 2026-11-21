@@ -73,21 +73,6 @@ data class Photo(
     val capturedAt: Long = System.currentTimeMillis(),
 )
 
-/**
- * Запрос к ИИ: пользователь может менять текст под конкретное задание.
- * kind определяет, где запрос предлагается (лист наряда / фото результата);
- * saved=1 — пользователь сохранил его как «готовый», остальные — история.
- */
-@Entity(tableName = "ai_prompts")
-data class AiPrompt(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val kind: PhotoKind,
-    val text: String,
-    val saved: Boolean = false,
-    val useCount: Int = 0,
-    val lastUsedAt: Long = System.currentTimeMillis(),
-)
-
 data class ZanieListItem(@Embedded val zanie: Zanie, val naryadCount: Int)
 
 data class NaryadListItem(
@@ -169,35 +154,10 @@ interface AppDao {
 
     @Query("SELECT * FROM photos WHERE id = :id")
     suspend fun getPhoto(id: Long): Photo?
-
-    // Запросы к ИИ: сохранённые «готовые» и история использованных
-    @Insert
-    suspend fun insertPrompt(prompt: AiPrompt): Long
-
-    @Update
-    suspend fun updatePrompt(prompt: AiPrompt)
-
-    @Query("DELETE FROM ai_prompts WHERE id = :id")
-    suspend fun deletePrompt(id: Long)
-
-    @Query("SELECT * FROM ai_prompts WHERE kind = :kind AND text = :text LIMIT 1")
-    suspend fun findPrompt(kind: PhotoKind, text: String): AiPrompt?
-
-    @Query("SELECT * FROM ai_prompts WHERE kind = :kind AND saved = 1 ORDER BY lastUsedAt DESC")
-    suspend fun savedPrompts(kind: PhotoKind): List<AiPrompt>
-
-    @Query(
-        """
-        SELECT * FROM ai_prompts
-        WHERE kind = :kind AND saved = 0 AND lastUsedAt > 0
-        ORDER BY lastUsedAt DESC LIMIT 8
-        """
-    )
-    suspend fun recentPrompts(kind: PhotoKind): List<AiPrompt>
 }
 
 @Database(
-    entities = [Zanie::class, Naryad::class, Photo::class, AiPrompt::class],
+    entities = [Zanie::class, Naryad::class, Photo::class],
     version = 3,
     exportSchema = false,
 )
@@ -246,6 +206,10 @@ abstract class AppDb : RoomDatabase() {
         }
 
         // Версия 3: таблица запросов к ИИ; фото и наряды не трогаем.
+        // ИИ удалён в сборке 45, но миграция оставлена: телефоны с версией 2
+        // должны подниматься до 3 без потери данных (fallbackToDestructiveMigration
+        // иначе снёс бы фото). Таблица ai_prompts остаётся сиротой — Room лишние
+        // таблицы игнорирует; при возврате ИИ (тег ai-v44) она снова нужна.
         private val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(

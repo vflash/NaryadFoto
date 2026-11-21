@@ -8,35 +8,19 @@ plugins {
 android {
     namespace = "ru.zavod.naryadfoto"
     compileSdk = 35
-    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "ru.zavod.naryadfoto"
         minSdk = 26
         targetSdk = 35
-        // номер сборки поднимаем на каждом новом APK — он виден на экране «ИИ-модель»
-        versionCode = 44
+        // номер сборки поднимаем на каждом новом APK
+        versionCode = 45
         versionName = "1.0"
-        // ИИ-библиотека (llama.cpp) собрана только под 64-бит ARM — это современные телефоны
-        ndk {
-            abiFilters += listOf("arm64-v8a")
-        }
-        // номер сборки проникает в нативный код: заголовок каждого прогона
-        // журнала помечен сборкой — иначе прогоны старого и нового APK в одном
-        // журнале неотличимы (19.11: отчёт пришёл со старой сборки, отличить
-        // удалось только по поведению кода)
-        externalNativeBuild {
-            cmake {
-                arguments += "-DNARYAD_VERSION_CODE=${versionCode}"
-            }
-        }
-    }
-
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.31.6"
-        }
+        // НАРЯДФОТО (сборка 45): ИИ-движок (llama.cpp через JNI) удалён из приложения:
+        // на целевом телефоне CPU-распознавание занимает минуты, Vulkan-путь мёртв
+        // (журналы 21.11); пользователь решил выпилить ИИ и сосредоточиться на
+        // фото-функциях. Нативной сборки больше нет: без ndk abiFilters и cmake.
+        // Полный ИИ-код с инструкцией возврата — тег ai-v44 и SPEC.md §7.
     }
 
     buildTypes {

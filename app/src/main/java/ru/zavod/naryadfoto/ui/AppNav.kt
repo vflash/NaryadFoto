@@ -7,7 +7,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import ru.zavod.naryadfoto.AppGraph
-import ru.zavod.naryadfoto.ui.screens.AiModelScreen
 import ru.zavod.naryadfoto.ui.screens.CaptureScreen
 import ru.zavod.naryadfoto.ui.screens.CreateTaskScreen
 import ru.zavod.naryadfoto.ui.screens.TaskListScreen
@@ -25,7 +24,6 @@ fun AppNav(graph: AppGraph) {
                 graph = graph,
                 onCreate = { nav.navigate("create") },
                 onOpen = { id -> nav.navigate("task/$id") },
-                onAi = { nav.navigate("ai") },
             )
         }
         composable("create") {
@@ -87,9 +85,6 @@ fun AppNav(graph: AppGraph) {
                 naryadId = entry.arguments!!.getLong("id"),
                 sheetMode = entry.arguments!!.getString("mode") == "sheet",
             )
-        }
-        composable("ai") {
-            AiModelScreen(graph = graph, onBack = { nav.popBackStack() })
         }
         composable(
             route = "viewer/{photoId}",

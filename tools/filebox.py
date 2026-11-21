@@ -14,8 +14,9 @@ aica-tunnel (ssh-aica → aica.ooko.pro, http и https). Со страницы �
 
 Доступ наружу закрыт путь-токеном: все адреса выглядят как
 https://aica.ooko.pro/<Токен>/... ; без токена — обычный 404 без подсказок.
-Единственный источник токена — AICA_TOKEN в AiEngine.kt (чтобы сборка приложения
-и ящик на ПК не разъезжались); /ping открыт — это только здоровье.
+Источник токена — AICA_TOKEN в этом файле (в ИИ-сборках токен жил ещё и в
+AiEngine.kt, чтобы приложение и ящик говорили одинаково; с удалением ИИ —
+только здесь); /ping открыт — это только здоровье.
 
 Запуск:  python tools/filebox.py [порт]      (по умолчанию 3000)
 Останов: Ctrl+C (или завершение фоновой задачи агента).
@@ -46,21 +47,17 @@ CT_BY_EXT = {
     ".json": "application/json; charset=utf-8",
 }
 
-# путь-пароль: единственный источник — AICA_TOKEN в исходнике приложения,
-# чтобы сборка на телефоне и ящик на ПК всегда говорили одним токеном
+# путь-пароль: единственный источник — объявлен здесь. В ИИ-сборках 24–44
+# он читался из AiEngine.kt (приложение и ящик говорили одним токеном);
+# приложение без ИИ (сборка 45) токена не содержит — прежний токен сохранён,
+# ссылки на старые APK остаются живыми. Возврат ИИ: тег ai-v44, SPEC §7.
+AICA_TOKEN = "REDACTED-AICA-TOKEN"
+
 def load_token() -> str:
-    src = os.path.join(ROOT, "app", "src", "main", "java", "ru", "zavod",
-                       "naryadfoto", "AiEngine.kt")
-    m = None
-    try:
-        with open(src, encoding="utf-8") as fh:
-            m = re.search(r'AICA_TOKEN\s*=\s*"([^"]+)"', fh.read())
-    except OSError:
-        pass
-    if not m:
-        sys.exit("не найден AICA_TOKEN в app/src/main/java/ru/zavod/naryadfoto/AiEngine.kt "
-                 "— без токена ящик наружу не открываем")
-    return m.group(1)
+    tok = os.environ.get("AICA_TOKEN") or AICA_TOKEN
+    if not tok:
+        sys.exit("AICA_TOKEN пуст — без токена ящик наружу не открываем")
+    return tok
 
 
 TOKEN = load_token()

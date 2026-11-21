@@ -17,3 +17,8 @@ local.properties
 # aica agent
 .ai-log/
 ai-patch-*.txt
+
+# временная рабочая папка агента (APK, логи, журналы) — в git не входит
+# (в ИИ-эпоху APK коммитились; с 45-й сборки — только в tmp_build и ящике)
+tmp_build/
+__pycache__/

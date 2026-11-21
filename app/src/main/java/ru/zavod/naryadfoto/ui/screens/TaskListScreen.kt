@@ -44,7 +44,6 @@ fun TaskListScreen(
     graph: AppGraph,
     onCreate: () -> Unit,
     onOpen: (Long) -> Unit,
-    onAi: () -> Unit,
 ) {
     val items by graph.dao.flowZanieList().collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
@@ -54,11 +53,6 @@ fun TaskListScreen(
         topBar = {
             TopAppBar(
                 title = { Text("Задания") },
-                actions = {
-                    IconButton(onClick = onAi) {
-                        Icon(Icons.Filled.AutoAwesome, contentDescription = "ИИ-модель")
-                    }
-                },
             )
         },
         floatingActionButton = {

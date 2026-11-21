@@ -1,8 +1,8 @@
 # НарядФото
 
 Оффлайн-приложение для Android: фотофиксация производственных нарядов-допусков.
-**Полный оффлайн** — фото, задания и распознавание живут только на телефоне,
-без серверов и аккаунтов.
+**Полный оффлайн** — фото и задания живут только на телефоне, без серверов,
+аккаунтов и сетевых разрешений.
 
 Иерархия данных: **Задание** (заголовок + описание) → **наряды** → у каждого
 наряда **листы** (сканы страниц наряда) и **фото результата** (показания
@@ -15,58 +15,46 @@
 ## Структура
 
 - `app/src/main/java/` — Kotlin + Jetpack Compose (экраны), Room (база), хранение фото
-- `app/src/main/cpp/` — JNI-прослойка нативного ИИ-движка (`ai_jni.cpp`)
-- `third_party/llama.cpp` — **git-подмодуль**: llama.cpp с поддержкой LFM3-VL
-- `app/build.gradle.kts` — конфигурация сборки, нативная часть через CMake
+- `app/build.gradle.kts` — конфигурация сборки (нативной части больше нет)
+- `third_party_patches/` — патчи к llama.cpp из ИИ-эпохи (знание для возврата, SPEC §7)
 
 ## Сборка
 
-Требуется: JDK 17, Android SDK (compileSdk 35), NDK **27.2.12479018**,
-CMake **3.31.6**. Настройки SDK — в локальном `local.properties` (в git не входит).
+Требуется: JDK 17, Android SDK (compileSdk 35). Настройки SDK — в локальном
+`local.properties` (в git не входит).
 
 ```
 gradlew.bat assembleDebug
 ```
 
-APK: `app/build/outputs/apk/debug/app-debug.apk`.
-Сборка долгая (первая ~10 мин — собирается llama.cpp). Только 64-битные
-телефоны (`arm64-v8a`).
+APK: `app/build/outputs/apk/debug/app-debug.apk`. Сборка обычная Java/Kotlin,
+без NDK и CMake; работает на любых телефонах с Android 8+ (minSdk 26).
 
-## Зависимость llama.cpp (подмодуль)
+## ИИ-распознавание: удалено (сборка 45)
 
-При клонировании репозитория:
-
-```
-git clone --recursive <url>
-# или уже внутри клона:
-git submodule update --init --recursive
-```
-
-Подмодуль закреплён за коммитом `4303cd94aed992aef378497b033188f251086591`
-(master llama.cpp, в который уже влита поддержка LFM3-VL и новый C API
-`llama_process` / `llama_batch_ext`). **Не обновлять на слепой HEAD**: код в
-`ai_jni.cpp` написан под этот C API. Обновление — только с перепроверкой сборки.
-
-## ИИ-распознавание (опционально, по желанию пользователя)
-
-Встроенный движок llama.cpp (только CPU) + модель **LiquidAI LFM3-VL-2B-GGUF**.
-Экран «ИИ-модель» (звёздочка в списке заданий): приложение само скачивает
-нужные файлы (HF, при недоступности — зеркало hf-mirror.com) либо по своей
-ссылке; можно и занести файлы с флешки.
-
-- `LFM3-VL-2B-Q4_K_M.gguf` (~1.1 ГБ) + `mmproj-LFM3-VL-2B-Q8_0.gguf` (~203 МБ)
-- на телефоне желательно ~3 ГБ свободного места и от ~3 ГБ ОЗУ
-- разрешение INTERNET используется **только** для скачивания модели;
-  распознавание и всё хранение — оффлайн
+Сборки 24–44 содержали встроенный движок llama.cpp (CPU) + модель
+**LiquidAI LFM3-VL-2B-GGUF**: экран «ИИ-модель» скачивал файлы сам (HF,
+зеркало hf-mirror.com), распознавание работало локально. Удалено по решению
+владельца: на эталонном телефоне (Xiaomi 12T Pro) распознавание снимало
+минуты, Vulkan-путь мёртв (UMA Adreno — SIGKILL при выгрузке весов, журналы
+21.11). **Как вернуть — SPEC.md §7**: весь код записан в git по тегу `ai-v44`
+(коммит ac083b6): cpp/, AiEngine.kt, DownloadService.kt, AiModelScreen.kt,
+блоки ViewerScreen/TaskList/AppNav/AppGraph/AppDb, манифест, gradle; пин
+подмодуля llama.cpp `4303cd94aed992aef378497b033188f251086591` (объекты
+подмодуля после удаления лежат в `.git/modules/third_party/llama.cpp`);
+патчи подмодуля — `third_party_patches/*.patch`; CMake-флаги (KleidiAI,
+armv8.2-a+dotprod+i8mm+fp16, Vulkan OFF) — в cpp/CMakeLists.txt на теге.
 
 ## Важные грабли (не наступать повторно)
 
 1. **CameraX не использовать** — на рабочем телефоне чёрный видоискатель.
    Съёмка через системную камеру (`ACTION_IMAGE_CAPTURE` + FileProvider).
-2. Флаги CMake задавать только через `set(... CACHE BOOL "" FORCE)` внутри
-   `CMakeLists.txt` — в AGP 8.6.1 Kotlin DSL `arguments` в `build.gradle.kts`
-   не компилируется (Unresolved reference).
-3. Нативная библиотека линкуется со статическим STL (`c++_static`), поэтому
-   в APK нет `libc++_shared.so` — это нормально.
-4. `AlertDialog` в Material3 требует `confirmButton` — без него ошибка
+2. `AlertDialog` в Material3 требует `confirmButton` — без него ошибка
    «None of the following candidates is applicable».
+3. Версию схемы Room (сейчас 3) не поднимать без миграции:
+   `fallbackToDestructiveMigration` снесёт фото. Миграция 2→3 (таблица
+   ai_prompts) оставлена намеренно — телефоны со старой схемой должны
+   обновляться без потери данных; таблица ai_prompts пока сирота.
+4. (ИИ-эпоха) Флаги CMake — только `set(... CACHE BOOL "" FORCE)` в
+   CMakeLists.txt; `ai_jni.cpp` написан под C API пина `4303cd94` —
+   подмодуль не обновлять на слепой HEAD.
