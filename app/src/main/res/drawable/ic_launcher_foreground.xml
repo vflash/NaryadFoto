@@ -1,16 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Иконка «НарядФото» (сборка 47): белый наряд-планшет со строками и тёмный
+  гаечный ключ на бирюзовом фоне. Геометрия — из DONE.md §7.1/§8.3 (облачный
+  ИИ, tmp_icon/), ключ выправлен в идеально симметричный вектор: круглая
+  головка Ø17 с прямоугольным зевом, прямая рукоятка с параллельными кромками.
+  Все элементы внутри безопасной зоны Ø66 (центр 54,54) — не срезаются
+  круглыми масками лаунчеров.
+-->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- планшет 36×44, скругление 5 -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M30,42h8l5,-8h30l5,8h8a6,6 0 0 1 6,6v30a6,6 0 0 1 -6,6H30a6,6 0 0 1 -6,-6V48a6,6 0 0 1 6,-6z" />
+        android:pathData="M41,36h26a5,5 0 0 1 5,5v34a5,5 0 0 1 -5,5H41a5,5 0 0 1 -5,-5V41a5,5 0 0 1 5,-5z" />
+
+    <!-- зажим 16×7 -->
     <path
-        android:fillColor="#00696D"
-        android:pathData="M54,62m-11,0a11,11 0 1 0 22,0a11,11 0 1 0 -22,0" />
-    <path
-        android:fillColor="#00696D"
-        android:pathData="M74,52m-3,0a3,3 0 1 0 6,0a3,3 0 1 0 -6,0" />
+        android:fillColor="#22333F"
+        android:pathData="M48,32h10a2,2 0 0 1 2,2v1a2,2 0 0 1 -2,2H48a2,2 0 0 1 -2,-2v-1a2,2 0 0 1 2,-2z" />
+
+    <!-- строки наряда 18 и 14 -->
+    <path android:fillColor="#00696D" android:pathData="M43,45h18v3h-18z" />
+    <path android:fillColor="#00696D" android:pathData="M43,52h14v3h-14z" />
+
+    <!--
+      Ключ: локально головка в (0,0), зев открыт вверх, рукоятка вниз;
+      группа поворачивается на 135° по часовой вокруг (64,76) — головка
+      смотрит в правый нижний угол, рукоятка идёт вверх-влево (wrench_teal_v3)
+    -->
+    <group
+        android:pivotX="64"
+        android:pivotY="76"
+        android:rotation="135">
+        <path
+            android:fillColor="#22333F"
+            android:pathData="M-3.5,7.75 A 8.5,8.5 0 0 1 -3,-7.95 L -3,-1.5 L 3,-1.5 L 3,-7.95 A 8.5,8.5 0 0 1 3.5,7.75 L 3.5,42 A 3.5,3.5 0 0 1 -3.5,42 Z" />
+    </group>
 </vector>
