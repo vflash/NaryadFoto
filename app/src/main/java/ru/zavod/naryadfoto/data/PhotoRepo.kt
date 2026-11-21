@@ -36,6 +36,42 @@ class PhotoRepo(private val appContext: Context, private val dao: AppDao) {
         }
 
     /**
+     * Фото из архива задания (Import): основные байты пишутся как есть — без
+     * пересжатия (в архиве уже q90, повторное сжатие деградировало бы качество),
+     * миниатюра генерируется заново. Декодируемая картинка обязательна:
+     * нечитаемое фото — null, ничего на диск и в БД не попадает.
+     */
+    suspend fun importPhoto(
+        naryadId: Long,
+        kind: PhotoKind,
+        label: String?,
+        capturedAt: Long,
+        mainBytes: ByteArray,
+    ): Photo? = withContext(Dispatchers.IO) {
+        val decoded = BitmapFactory.decodeByteArray(mainBytes, 0, mainBytes.size)
+            ?: return@withContext null
+        try {
+            val dir = dirFor(naryadId)
+            val uid = UUID.randomUUID().toString().take(12)
+            val fileName = "p_$uid.jpg"
+            val thumbName = "t_$uid.jpg"
+            File(dir, fileName).writeBytes(mainBytes)
+            val t = ImageOps.scaleTo(decoded, 480)
+            File(dir, thumbName).outputStream().use { t.compress(Bitmap.CompressFormat.JPEG, 70, it) }
+            if (t !== decoded) t.recycle()
+            val id = dao.insertPhoto(
+                Photo(
+                    naryadId = naryadId, kind = kind, label = label,
+                    fileName = fileName, thumbName = thumbName, capturedAt = capturedAt,
+                )
+            )
+            dao.getPhoto(id)!!
+        } finally {
+            decoded.recycle()
+        }
+    }
+
+    /**
      * Поворот хранящегося фото на 90° по часовой: пиксели пересохраняются,
      * файлы получают новые имена (чтобы просмотрщик перезагрузил картинку).
      */

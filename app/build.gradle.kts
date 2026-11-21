@@ -14,13 +14,19 @@ android {
         minSdk = 26
         targetSdk = 35
         // номер сборки поднимаем на каждом новом APK
-        versionCode = 54
+        versionCode = 55
         versionName = "1.0"
         // НАРЯДФОТО (сборка 45): ИИ-движок (llama.cpp через JNI) удалён из приложения:
         // на целевом телефоне CPU-распознавание занимает минуты, Vulkan-путь мёртв
         // (журналы 21.11); пользователь решил выпилить ИИ и сосредоточиться на
         // фото-функциях. Нативной сборки больше нет: без ndk abiFilters и cmake.
         // Полный ИИ-код с инструкцией возврата — тег ai-v44 и SPEC.md §7.
+    }
+
+    buildFeatures {
+        // BuildConfig нужен manifest.json архива задания: поле appVersion
+        // (формат naryadfoto-zanie v1, SPEC §5.9); в AGP 8 генерация по умолчанию выключена
+        buildConfig = true
     }
 
     buildTypes {

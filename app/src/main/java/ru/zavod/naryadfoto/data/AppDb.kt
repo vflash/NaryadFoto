@@ -152,6 +152,10 @@ interface AppDao {
     @Query("SELECT * FROM photos WHERE naryadId = :naryadId ORDER BY kind ASC, capturedAt ASC")
     fun flowPhotos(naryadId: Long): Flow<List<Photo>>
 
+    // Одноразовое чтение для сборки архива задания (Export.buildTaskZip)
+    @Query("SELECT * FROM photos WHERE naryadId = :naryadId ORDER BY kind ASC, capturedAt ASC")
+    suspend fun getPhotos(naryadId: Long): List<Photo>
+
     @Query("SELECT * FROM photos WHERE id = :id")
     suspend fun getPhoto(id: Long): Photo?
 }
