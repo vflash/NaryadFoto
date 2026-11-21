@@ -798,8 +798,13 @@ bool pin_to_big_cores(int want) {
 // ─── сборка 40: уровни GPU и метка уровня ───
 // Вылет 39-й сборки: журнал оборвался на первой выгрузке весов в Vulkan (после строк
 // инициализации CPU-бэкенда, до сводки размеров буферов), блока «НАТИВНЫЙ ВЫЛЕТ» нет —
-// значит процесс убила система (SIGKILL за память, неуловим) или драйвер (SIGSEGV,
-// который раньше не перехватывался). Чтобы приложение не вылетало по кругу, перед каждой
+// процесс убила система (SIGKILL за память, неуловим). Сборка 40 подтвердила причину
+// (журнал 21.11 02:51): Adreno — IGPU, старый поиск его не находил, лестница не
+// запускалась, но уже регистрация Vulkan-бэкенда отключала mmap-загрузку весов
+// (у встроенных GPU mmap_support=false) → 993 МиБ весов читались в обычную память
+// поверх репака KleidiAI → конец памяти → убийство. Сборка 41: IGPU находится,
+// mmap включён явно, CPU-уровни ограничены CPU-устройством. Чтобы приложение не
+// вылетало по кругу, перед каждой
 // GPU-попыткой пишем метку «attempt N» в файл gpu_state (папка модели), после полной
 // готовности движка — «start N». Процесс умерли посреди попытки — следующий запуск видит
 // «attempt N» и начинает с уровня N-1. Уровни:
@@ -884,13 +889,24 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
     // и что выбрано. Если GPU открылся — пробуем все слои модели и кодировщик
     // снимка на нём; любая неудача инициализации — откат на прежний CPU-путь.
     ggml_backend_dev_t gpu_dev = nullptr;
+    ggml_backend_dev_t cpu_dev = nullptr;
     {
         std::string devs;
         for (size_t i = 0, n = ggml_backend_dev_count(); i < n; i++) {
             ggml_backend_dev_t d = ggml_backend_dev_get(i);
             if (!devs.empty()) devs += ", ";
             devs += ggml_backend_dev_name(d);
-            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU && !gpu_dev) gpu_dev = d;
+            // сборка 41: Adreno — встроенный GPU, и ggml-vulkan помечает его типом
+            // IGPU, а не GPU (ggml_backend_vk_device_get_type: is_integrated_gpu).
+            // В сборках 39–40 поиск смотрел только на GPU-тип — устройство не
+            // находилось, лестница уровней не запускалась, и при этом одна только
+            // регистрация Vulkan-бэкенда сдвигала загрузку весов с mmap на чтение
+            // в обычную память (у встроенных GPU mmap_support=false) — отсюда оба
+            // вылета при загрузке. Теперь IGPU считается GPU, CPU-устройство тоже
+            // запоминается (им ограничиваем модель на CPU-уровнях лестницы).
+            const enum ggml_backend_dev_type dt = ggml_backend_dev_type(d);
+            if ((dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) && !gpu_dev) gpu_dev = d;
+            if (dt == GGML_BACKEND_DEVICE_TYPE_CPU && !cpu_dev) cpu_dev = d;
         }
         note_log("движок: устройства движка: " + (devs.empty() ? std::string("нет") : devs));
     }
@@ -996,6 +1012,18 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
             write_gpu_state("attempt", tier);  // метка ДО попытки: вылет не успеет её стереть
         }
         mparams.n_gpu_layers = lm_gpu ? -1 : 0;
+        // сборка 41: режим загрузки задаём явно (LLAMA_LOAD_MODE_MMAP) — при AUTO
+        // llama.cpp сам отключает mmap, если среди устройств модели оказался
+        // встроенный GPU (mmap_support=false): именно так сборки 39–40 грузили
+        // 993 МиБ весов в обычную память и получали OOM-убийство при load_tensors.
+        // На CPU-уровнях лестницы (1–2) к модели приписываем только CPU-устройство:
+        // путь загрузки становится ровно тем, что работал в сборках 33–38 (mmap +
+        // KleidiAI-репак), а Vulkan0 остаётся незанятым. На уровне 3 устройства
+        // выбирает сам llama (Vulkan0), mmap при этом читает файл отображёнными
+        // страницами, а в память ложатся только GPU-буферы весов.
+        ggml_backend_dev_t dev_list[2] = { cpu_dev, nullptr };
+        mparams.devices = (!lm_gpu && cpu_dev) ? dev_list : nullptr;
+        mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
 
         e->model = llama_model_load_from_file(model.c_str(), mparams);
         if (!e->model) {
@@ -1161,7 +1189,9 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
     if (nStripsC < 1) nStripsC = 1;
     if (nStripsC > 6) nStripsC = 6;
     const long long t_all0 = now_ms();
-    char sstart[80];
+    char sstart[160];  // сборка 41: буфер был 80 — строка на UTF-8 обрезалась
+                       // ровно на «, полосок=N» (предупреждение компилятора
+                       // -Wformat-truncation; в журнале маркера полосок не было)
     snprintf(sstart, sizeof sstart, "распознавание: старт (приковка ядер выполнена, полосок=%d)", nStripsC);
     note_log(sstart);
 
