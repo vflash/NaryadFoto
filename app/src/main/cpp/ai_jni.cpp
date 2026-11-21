@@ -807,7 +807,9 @@ bool pin_to_big_cores(int want) {
 // вылетало по кругу, перед каждой
 // GPU-попыткой пишем метку «attempt N» в файл gpu_state (папка модели), после полной
 // готовности движка — «start N». Процесс умерли посреди попытки — следующий запуск видит
-// «attempt N» и начинает с уровня N-1. Уровни:
+// «attempt N» и начинает с уровня N-1. Сборка 42: распознавание тоже перевооружает
+// «attempt N» и закрепляет «start N» только дожив до ответа — так вылет на любом
+// GPU-этапе понижает уровень, а успешная работа её подтверждает. Уровни:
 //   3 — все слои модели + кодировщик снимка на GPU (как в 39-й сборке);
 //   2 — кодировщик снимка на GPU, слои модели на CPU (меньше GPU-памяти, а кодировщик —
 //       самая долгая часть прежнего CPU-пути: ~164 с против нескольких секунд на GPU);
@@ -867,6 +869,15 @@ long file_mb(const char * path) {
     if (stat(path, &st) != 0) return -1;
     return (long) (st.st_size / (1024 * 1024));
 }
+
+// сборка 42: уровень GPU, реально выбранный при инициализации (2 или 3; 0 — GPU
+// не участвует). Метка уровня живёт по-новому: «attempt N» пишется перед GPU-
+// загрузкой И перед каждым распознаванием, а «start N» — только когда движок
+// полностью готов и когда распознавание дожило до ответа. Так вылет на любом
+// GPU-этапе (загрузка весов, кодировщик, расчёт) понижает уровень на следующем
+// запуске, а успешная работа уровень закрепляет; прежнее закрепление сразу после
+// контекста допускало круговые вылеты, если убийство приходило позже
+int g_gpu_tier_active = 0;
 
 int g_want_threads = 4; // задаётся в nativeInit, повторяет в nativeRecognize
 
@@ -1077,7 +1088,11 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
         } else {
             note_log("движок: режим — CPU (GPU не найден)");
         }
-        if (gpu_dev != nullptr) write_gpu_state("start", tier);  // уровень закреплён до следующего запуска
+        // сборка 42: уровень не закрепляется сразу — закрепление происходит после
+        // полной готовности движка и после первого успешного распознавания
+        // (g_gpu_tier_active); до тех пор метка остаётся «attempt N» и любой
+        // срыв понижает уровень
+        g_gpu_tier_active = (tier >= 2) ? tier : 0;
         break;
     }
     char cpnote[160];
@@ -1145,6 +1160,9 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeInit(
                  t - t_phase, t - t_init);
         note_log(buf);
     }
+    // сборка 42: движок полностью готов (веса, контекст и кодировщик — всё, что
+    // требовало GPU, уже загружено) — здесь закрепляем уровень впервые
+    if (g_gpu_tier_active) write_gpu_state("start", g_gpu_tier_active);
     LOGI("engine ready: n_ctx=%u n_threads=%d", cparams.n_ctx, (int) nThreads);
     return reinterpret_cast<jlong>(e);
 }
@@ -1194,6 +1212,10 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
                        // -Wformat-truncation; в журнале маркера полосок не было)
     snprintf(sstart, sizeof sstart, "распознавание: старт (приковка ядер выполнена, полосок=%d)", nStripsC);
     note_log(sstart);
+    // сборка 42: перевооружение метки перед каждой попыткой распознавания — вылет
+    // в GPU-расчёте понизит уровень на следующем запуске (после успешного ответа
+    // метка закрепится обратно)
+    if (g_gpu_tier_active) write_gpu_state("attempt", g_gpu_tier_active);
 
     // эта нить тоже участвует в расчётах (главная в пуле ggml) — приковуем и её:
     // корутина Kotlin могла попасть на другой поток пула с обычной маскировкой
@@ -1464,6 +1486,9 @@ Java_ru_zavod_naryadfoto_AiEngine_nativeRecognize(
     }
     if (failed && out.empty()) return nullptr;
 
+    // сборка 42: распознавание дожило до ответа — уровень GPU подтверждён делом,
+    // закрепляем его до следующего перевооружения
+    if (g_gpu_tier_active) write_gpu_state("start", g_gpu_tier_active);
     jbyteArray arr = env->NewByteArray((jsize) out.size());
     if (arr) env->SetByteArrayRegion(arr, 0, (jsize) out.size(), reinterpret_cast<const jbyte *>(out.data()));
     return arr;
