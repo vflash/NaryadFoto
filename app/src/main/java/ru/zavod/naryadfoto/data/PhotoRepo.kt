@@ -23,7 +23,9 @@ class PhotoRepo(private val appContext: Context, private val dao: AppDao) {
             val uid = UUID.randomUUID().toString().take(12)
             val fileName = "p_$uid.jpg"
             val thumbName = "t_$uid.jpg"
-            File(dir, fileName).outputStream().use { main.compress(Bitmap.CompressFormat.JPEG, 84, it) }
+            // q90: визуально неотличимо от снимка камеры; 84 давал заметные
+            // артефакты пересжатия на тексте нарядов при зуме
+            File(dir, fileName).outputStream().use { main.compress(Bitmap.CompressFormat.JPEG, 90, it) }
             File(dir, thumbName).outputStream().use { thumb.compress(Bitmap.CompressFormat.JPEG, 70, it) }
             if (main !== thumb) thumb.recycle()
             main.recycle()
@@ -48,7 +50,7 @@ class PhotoRepo(private val appContext: Context, private val dao: AppDao) {
         val uid = UUID.randomUUID().toString().take(12)
         val newMain = "p_$uid.jpg"
         val newThumb = "t_$uid.jpg"
-        File(dir, newMain).outputStream().use { rotated.compress(Bitmap.CompressFormat.JPEG, 84, it) }
+        File(dir, newMain).outputStream().use { rotated.compress(Bitmap.CompressFormat.JPEG, 90, it) }
         val t = ImageOps.scaleTo(rotated, 480)
         File(dir, newThumb).outputStream().use { t.compress(Bitmap.CompressFormat.JPEG, 70, it) }
         if (t !== rotated) t.recycle()

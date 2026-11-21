@@ -44,10 +44,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Size
 import kotlinx.coroutines.launch
 import ru.zavod.naryadfoto.AppGraph
 import ru.zavod.naryadfoto.data.Photo
@@ -209,6 +212,7 @@ private fun ZoomablePhoto(
     onZoomChanged: (Boolean) -> Unit,
     onLongPress: () -> Unit,
 ) {
+    val context = LocalContext.current
     var scale by remember { mutableFloatStateOf(1f) }
     var tx by remember { mutableFloatStateOf(0f) }
     var ty by remember { mutableFloatStateOf(0f) }
@@ -304,7 +308,11 @@ private fun ZoomablePhoto(
             },
     ) {
         AsyncImage(
-            model = model,
+            // Coil урезает декодированный битмап до размера экрана (по умолчанию
+            // берётся размер вью); зум делается поверх него (graphicsLayer) и
+            // картинка мылится. size(4096) = просим декодировать без уменьшения
+            // (наш основной файл как раз ≤4096px), зум до 4× остаётся резким
+            model = ImageRequest.Builder(context).data(model).size(Size(4096, 4096)).build(),
             contentDescription = null,
             contentScale = ContentScale.Fit,
             modifier = Modifier

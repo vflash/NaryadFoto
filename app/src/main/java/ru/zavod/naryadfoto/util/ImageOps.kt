@@ -10,12 +10,15 @@ import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 
 object ImageOps {
-    private const val MAX_EDGE = 2048
+    // 4096: родное разрешение камеры телефона (12 МП = 4032×3024) сохраняется
+    // целиком — снимок не урезается до 2048, как было в ИИ-эпохе (модель
+    // видела только 2048 и этого хватало; теперь качество нужно пользователю)
+    private const val MAX_EDGE = 4096
     private const val THUMB_EDGE = 480
 
     /**
      * Принимает JPEG с камеры или изображение из галереи/файла (JPEG, PNG, HEIC),
-     * возвращает (основной bitmap ~2048px, превью ~480px) уже без EXIF-поворота.
+     * возвращает (основной bitmap ~4096px, превью ~480px) уже без EXIF-поворота.
      */
     fun processImage(bytes: ByteArray): Pair<Bitmap, Bitmap> {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
