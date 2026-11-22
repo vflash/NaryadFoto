@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Тёмный вариант: тот же бирюзовый тон (Theme.kt TealDark) -->
+    <style name="Theme.NaryadFoto" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#7CD8CE</item>
+        <item name="colorSurface">#0F1512</item>
+        <item name="android:colorBackground">#0F1512</item>
+    </style>
+</resources>

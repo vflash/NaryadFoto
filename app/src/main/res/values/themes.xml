@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.NaryadFoto" parent="Theme.Material3.DayNight.NoActionBar" />
+    <!-- Окно до первого кадра Compose: фон и primary в тон бирюзовой палитре
+         приложения (Theme.kt), а не нейтрально-фиолетовые из Material3 -->
+    <style name="Theme.NaryadFoto" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#189197</item>
+        <item name="colorSurface">#F6FAF7</item>
+        <item name="android:colorBackground">#F6FAF7</item>
+    </style>
 </resources>
