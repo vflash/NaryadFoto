@@ -38,7 +38,7 @@ APK: `app/build/outputs/apk/debug/app-debug.apk`. Сборка обычная Ja
 владельца: на эталонном телефоне (Xiaomi 12T Pro) распознавание снимало
 минуты, Vulkan-путь мёртв (UMA Adreno — SIGKILL при выгрузке весов, журналы
 21.11). **Как вернуть — SPEC.md §7**: весь код записан в git по тегу `ai-v44`
-(коммит ac083b6): cpp/, AiEngine.kt, DownloadService.kt, AiModelScreen.kt,
+(коммит b886fdd): cpp/, AiEngine.kt, DownloadService.kt, AiModelScreen.kt,
 блоки ViewerScreen/TaskList/AppNav/AppGraph/AppDb, манифест, gradle; пин
 подмодуля llama.cpp `4303cd94aed992aef378497b033188f251086591` (объекты
 подмодуля после удаления лежат в `.git/modules/third_party/llama.cpp`);
