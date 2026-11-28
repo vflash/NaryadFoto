@@ -14,9 +14,10 @@ aica-tunnel (ssh-aica → aica.ooko.pro, http и https). Со страницы �
 
 Доступ наружу закрыт путь-токеном: все адреса выглядят как
 https://aica.ooko.pro/<Токен>/... ; без токена — обычный 404 без подсказок.
-Источник токена — AICA_TOKEN в этом файле (в ИИ-сборках токен жил ещё и в
-AiEngine.kt, чтобы приложение и ящик говорили одинаково; с удалением ИИ —
-только здесь); /ping открыт — это только здоровье.
+Источник токена — переменная окружения AICA_TOKEN или нехранимый в git файл
+tools/filebox_token.txt (репозиторий публичный, токен в git не лежит; в
+ИИ-сборках 24–44 токен жил в этом файле и в AiEngine.kt — в git-истории он
+вычищен заменой); /ping открыт — это только здоровье.
 
 Запуск:  python tools/filebox.py [порт]      (по умолчанию 3000)
 Останов: Ctrl+C (или завершение фоновой задачи агента).
@@ -47,16 +48,23 @@ CT_BY_EXT = {
     ".json": "application/json; charset=utf-8",
 }
 
-# путь-пароль: единственный источник — объявлен здесь. В ИИ-сборках 24–44
-# он читался из AiEngine.kt (приложение и ящик говорили одним токеном);
-# приложение без ИИ (сборка 45) токена не содержит — прежний токен сохранён,
-# ссылки на старые APK остаются живыми. Возврат ИИ: тег ai-v44, SPEC §7.
-AICA_TOKEN = "REDACTED-AICA-TOKEN"
-
+# путь-пароль: сам токен в git не лежит (репозиторий публичный). Источники по
+# порядку: 1) переменная окружения AICA_TOKEN; 2) нехранимый файл
+# tools/filebox_token.txt (в .gitignore). В ИИ-сборках 24–44 токен лежал здесь
+# и в AiEngine.kt; в git-истории он вычищен заменой. Приложение без ИИ
+# (сборка 45) токена не содержит. Возврат ИИ: тег ai-v44, SPEC §7.
 def load_token() -> str:
-    tok = os.environ.get("AICA_TOKEN") or AICA_TOKEN
+    tok = os.environ.get("AICA_TOKEN") or ""
     if not tok:
-        sys.exit("AICA_TOKEN пуст — без токена ящик наружу не открываем")
+        try:
+            with open(os.path.join(HERE, "filebox_token.txt"), encoding="utf-8") as f:
+                tok = f.read().strip()
+        except OSError:
+            tok = ""
+    if not tok:
+        sys.exit("AICA_TOKEN пуст — без токена ящик наружу не открываем "
+                 "(задайте переменную AICA_TOKEN или запишите токен в "
+                 "tools/filebox_token.txt — этот файл в .gitignore)")
     return tok
 
 
